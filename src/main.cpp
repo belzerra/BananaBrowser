@@ -40,7 +40,7 @@ namespace fs = std::filesystem;
 
 namespace {
 
-constexpr const char* kAppVersion = "0.1.1";
+constexpr const char* kAppVersion = "0.1.2";
 
 // Dynamic dual-panel geometry (auto-adapts to RG DS 640x480 and RG DS+ higher 4:3 panels)
 int g_panelW = 640;
@@ -127,14 +127,18 @@ constexpr const char* kAdBlockJs = R"JS(
       var skip = document.querySelector('.ytp-ad-skip-button, .ytp-ad-skip-button-modern, .ytp-skip-ad-button');
       if (skip) { try { skip.click(); } catch(e) {} }
       var player = document.querySelector('.html5-video-player');
+      var v = document.querySelector('video');
       if (player && player.classList.contains('ad-showing')) {
-        var v = document.querySelector('video');
         if (v) {
+          if (!v.muted) v.__bananaAdMuted = true;
           v.muted = true;
           if (isFinite(v.duration) && v.duration > 0 && v.currentTime < v.duration - 0.2) {
             v.currentTime = v.duration;
           }
         }
+      } else if (v && v.__bananaAdMuted) {
+        v.__bananaAdMuted = false;
+        v.muted = false;
       }
     }, 450);
   }
@@ -458,9 +462,30 @@ constexpr const char* kBaseUxJs = R"JS(
     else window.__bananaEnterFs();
   };
 
-  // Intercept YouTube's fullscreen button so it uses our rock-solid CSS fullscreen instead of flaky WPE native fullscreen!
+  // Intercept YouTube's fullscreen button (touch + pointer + click) AND native requestFullscreen / orientation.lock so m.youtube.com NEVER aborts fullscreen after 1s!
   if ((location.hostname || '').indexOf('youtube.com') !== -1) {
-    document.addEventListener('click', function(ev) {
+    try {
+      if (screen && screen.orientation && screen.orientation.lock) {
+        screen.orientation.lock = function() { return Promise.resolve(); };
+      }
+    } catch (e) {}
+
+    var origReqFs = Element.prototype.requestFullscreen;
+    var origWebkitReqFs = Element.prototype.webkitRequestFullscreen;
+    var bananaReqFs = function() {
+      window.__bananaEnterFs();
+      return Promise.resolve();
+    };
+    try {
+      if (origReqFs) Element.prototype.requestFullscreen = bananaReqFs;
+      if (origWebkitReqFs) Element.prototype.webkitRequestFullscreen = bananaReqFs;
+      if (typeof HTMLVideoElement !== 'undefined' && HTMLVideoElement.prototype.webkitEnterFullscreen) {
+        HTMLVideoElement.prototype.webkitEnterFullscreen = function() { window.__bananaEnterFs(); };
+      }
+    } catch (e) {}
+
+    var lastFsToggleMs = 0;
+    function handleYtFsEvent(ev) {
       var target = ev.target;
       if (!target || !target.closest) return;
       var fsBtn = target.closest('.ytp-fullscreen-button, button.fullscreen-icon, button[aria-label*="Tela cheia"], button[aria-label*="Full screen"], button[aria-label*="Sair da tela cheia"], button[aria-label*="Exit full screen"]');
@@ -468,9 +493,19 @@ constexpr const char* kBaseUxJs = R"JS(
         ev.preventDefault();
         ev.stopPropagation();
         ev.stopImmediatePropagation();
-        window.__bananaToggleFs();
+        if (ev.type === 'touchstart' || ev.type === 'pointerdown') return;
+        var now = Date.now();
+        if (now - lastFsToggleMs > 320) {
+          lastFsToggleMs = now;
+          window.__bananaToggleFs();
+        }
       }
-    }, true);
+    }
+    document.addEventListener('touchstart', handleYtFsEvent, { capture: true, passive: false });
+    document.addEventListener('touchend', handleYtFsEvent, { capture: true, passive: false });
+    document.addEventListener('pointerdown', handleYtFsEvent, true);
+    document.addEventListener('pointerup', handleYtFsEvent, true);
+    document.addEventListener('click', handleYtFsEvent, true);
   }
 
   function onFsChange() {
@@ -723,6 +758,10 @@ struct UiStrings {
     const char* avatarGoogle;
     const char* avatarLocal;
     const char* avatarHint;
+    const char* autoOffLbl;
+    const char* autoOffNever;
+    const char* dtapWakeTitle;
+    const char* dtapWakeDesc;
 };
 
 const UiStrings kStrPt = {
@@ -766,7 +805,7 @@ const UiStrings kStrPt = {
     "Bloqueia rastreadores, banners e anúncios do YouTube.",
     "Limpar cache e cookies",
     "Dados limpos!",
-    "Cinema",
+    "Apagar Tela",
     "Qualidade máx. YouTube (H.264 30fps)",
     "Reduz muito o uso da CPU na tela 640x480.",
     "Automático",
@@ -778,7 +817,7 @@ const UiStrings kStrPt = {
     "Gradiente e contorno com brilho (desligue para modo Flat).",
     "Otimizar imagens 4K (≤ 800px)",
     "Reduz imagens gigantes sem alterar o layout dos sites.",
-    "✕ Sair FS",
+    "Sair FS",
     "Tela Cheia",
     "Perfil",
     "Sem nome definido",
@@ -790,7 +829,11 @@ const UiStrings kStrPt = {
     "Pesquisar",
     "Foto sincronizada do Google",
     "Foto local (userdata/avatar)",
-    "Faça login no Google/YouTube para puxar sua foto"
+    "Faça login no Google/YouTube para puxar sua foto",
+    "Apagar tela de baixo por inatividade",
+    "Nunca",
+    "Toque duplo para acender tela",
+    "Exige 2 toques rápidos para ligar a tela de baixo apagada."
 };
 
 const UiStrings kStrEn = {
@@ -834,7 +877,7 @@ const UiStrings kStrEn = {
     "Blocks trackers, banners, and YouTube ads natively.",
     "Clear cache & cookies",
     "Data cleared!",
-    "Cinema",
+    "Screen Off",
     "YouTube Max Quality (H.264 30fps)",
     "Cuts CPU load dramatically on 640x480 screen.",
     "Auto",
@@ -846,7 +889,7 @@ const UiStrings kStrEn = {
     "Glossy gradient & directional rim (turn off for Flat).",
     "Optimize 4K Images (≤ 800px)",
     "Downscales huge images without breaking site layout.",
-    "✕ Exit FS",
+    "Exit FS",
     "Fullscreen",
     "Profile",
     "No nickname set",
@@ -858,7 +901,11 @@ const UiStrings kStrEn = {
     "Search",
     "Synced from Google account",
     "Local photo (userdata/avatar)",
-    "Sign in to Google/YouTube to sync your avatar"
+    "Sign in to Google/YouTube to sync your avatar",
+    "Auto-turn off bottom screen",
+    "Never",
+    "Double-tap to wake screen",
+    "Require 2 quick taps to turn the bottom screen back on."
 };
 
 const UiStrings& S(Lang l) { return (l == Lang::PtBr) ? kStrPt : kStrEn; }
@@ -1238,7 +1285,7 @@ std::vector<TouchDevice> OpenTouchDevices() {
 struct AppState;
 static void DispatchTopTouch(AppState& app, float x, float y, bool down, bool prevDown);
 static void MarkUserActivity(AppState& app);
-static bool WakeCinemaModeIfActive(AppState& app, bool down);
+static bool WakeCinemaModeIfActive(AppState& app, bool down, bool prevDown);
 
 void PollTouchDevices(std::vector<TouchDevice>& devs, AppState& app) {
     ImGuiIO& io = ImGui::GetIO();
@@ -1272,7 +1319,9 @@ void PollTouchDevices(std::vector<TouchDevice>& devs, AppState& app) {
                     DispatchTopTouch(app, px, py, td.down, td.prevDown);
                     td.prevDown = td.down;
                 } else {
-                    if (WakeCinemaModeIfActive(app, td.down)) continue;
+                    bool prevDown = td.prevDown;
+                    td.prevDown = td.down;
+                    if (WakeCinemaModeIfActive(app, td.down, prevDown)) continue;
                     float px = static_cast<float>(g_panelW) + nx * static_cast<float>(g_panelW);
                     float py = ny * static_cast<float>(g_panelH);
                     io.AddMouseSourceEvent(ImGuiMouseSource_TouchScreen);
@@ -1618,6 +1667,10 @@ struct AppState {
     bool isFullscreen = false;
     bool cinemaMode = false;
     bool cinemaWakeSwallow = false;
+    int bottomAutoOffSec = 0; // 0 = Never, 15, 30, 60
+    bool doubleTapWake = false;
+    uint32_t lastBottomTouchMs = 0;
+    uint32_t lastCinemaTapMs = 0;
     uint32_t clearedToastUntil = 0;
     std::string topToastText;
     uint32_t topToastUntil = 0;
@@ -1743,7 +1796,10 @@ struct AppState {
         if (cinemaMode == on) return;
         cinemaMode = on;
         SetBottomBacklightPower(!on);
-        lastActivityMs = SDL_GetTicks();
+        uint32_t now = SDL_GetTicks();
+        lastActivityMs = now;
+        lastCinemaTapMs = 0;
+        if (!on) lastBottomTouchMs = now;
     }
 
     void applyWebContextLang() {
@@ -1811,6 +1867,8 @@ struct AppState {
         webkit_settings_set_enable_media_capabilities(ws, TRUE);
         webkit_settings_set_enable_media_stream(ws, TRUE);
         webkit_settings_set_enable_fullscreen(ws, TRUE);
+        webkit_settings_set_media_playback_requires_user_gesture(ws, FALSE);
+        webkit_settings_set_media_playback_allows_inline(ws, TRUE);
         webkit_settings_set_enable_smooth_scrolling(ws, FALSE);
         webkit_settings_set_enable_write_console_messages_to_stdout(ws, TRUE);
         webkit_web_view_set_zoom_level(t->webView, t->zoomPct / 100.0);
@@ -1907,6 +1965,11 @@ struct AppState {
                 userName = v;
             } else if (k == "avatar_url") {
                 avatarUrl = v;
+            } else if (k == "bottom_off") {
+                int s = std::atoi(v.c_str());
+                bottomAutoOffSec = (s == 15 || s == 30 || s == 60) ? s : 0;
+            } else if (k == "dtap_wake") {
+                doubleTapWake = (v == "1");
             }
         }
     }
@@ -1930,6 +1993,8 @@ struct AppState {
         f << "startpage=" << (useStartPage ? "1" : "0") << "\n";
         f << "username=" << userName << "\n";
         f << "avatar_url=" << avatarUrl << "\n";
+        f << "bottom_off=" << bottomAutoOffSec << "\n";
+        f << "dtap_wake=" << (doubleTapWake ? "1" : "0") << "\n";
     }
 
     void loadLocalAvatar() {
@@ -2365,11 +2430,19 @@ static void MarkUserActivity(AppState& app) {
     app.lastActivityMs = SDL_GetTicks();
 }
 
-static bool WakeCinemaModeIfActive(AppState& app, bool down) {
+static bool WakeCinemaModeIfActive(AppState& app, bool down, bool prevDown) {
     if (app.cinemaMode) {
-        if (down) {
-            app.setCinemaMode(false);
-            app.cinemaWakeSwallow = true;
+        if (down && !prevDown) {
+            uint32_t now = SDL_GetTicks();
+            if (!app.doubleTapWake) {
+                app.setCinemaMode(false);
+                app.cinemaWakeSwallow = true;
+            } else if (app.lastCinemaTapMs > 0 && (now - app.lastCinemaTapMs <= 450)) {
+                app.setCinemaMode(false);
+                app.cinemaWakeSwallow = true;
+            } else {
+                app.lastCinemaTapMs = now;
+            }
         }
         return true;
     }
@@ -2377,6 +2450,7 @@ static bool WakeCinemaModeIfActive(AppState& app, bool down) {
         if (!down) app.cinemaWakeSwallow = false;
         return true;
     }
+    app.lastBottomTouchMs = SDL_GetTicks();
     return false;
 }
 
@@ -2830,6 +2904,197 @@ static ImVec4 MixColor(const ImVec4& a, const ImVec4& b, float t) {
     return ImVec4(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t, a.z + (b.z - a.z) * t, a.w + (b.w - a.w) * t);
 }
 
+static void DrawLiquidGlassRect(ImDrawList* dl, ImVec2 pMin, ImVec2 pMax, float rounding,
+                                const ImVec4& baseCol, bool dark, bool colored, bool isGlass,
+                                const ImVec4* customRim = nullptr) {
+    float w = pMax.x - pMin.x;
+    float h = pMax.y - pMin.y;
+    if (w <= 1.0f || h <= 1.0f) return;
+    float r = std::min(rounding, std::min(w, h) * 0.5f);
+
+    if (!isGlass) {
+        ImVec4 bd = customRim ? *customRim : (colored ? baseCol : ImGui::GetStyleColorVec4(ImGuiCol_Border));
+        dl->AddRectFilled(pMin, pMax, ImGui::ColorConvertFloat4ToU32(baseCol), r);
+        dl->AddRect(pMin, pMax, ImGui::ColorConvertFloat4ToU32(bd), r, 0, customRim ? Sx(1.6f) : 1.0f);
+        return;
+    }
+
+    // Sphere-inspired Liquid Glass:
+    // 1. Centered triangle fan with silky BL<->TR diagonal specular sheen & deep shaded TL/BR corners
+    ImVec4 sheenCol, cornerCol, innerShadCol, rimBright, rimSoft;
+    if (colored) {
+        sheenCol     = MixColor(baseCol, ImVec4(1.0f, 1.0f, 1.0f, 1.0f), 0.28f);
+        cornerCol    = MixColor(baseCol, ImVec4(0.0f, 0.0f, 0.0f, 1.0f), 0.28f);
+        innerShadCol = ImVec4(0.0f, 0.0f, 0.0f, 0.26f);
+        rimBright    = customRim ? *customRim : MixColor(baseCol, ImVec4(1.0f, 1.0f, 1.0f, 1.0f), 0.65f);
+        rimSoft      = customRim ? *customRim : MixColor(baseCol, ImVec4(1.0f, 1.0f, 1.0f, 1.0f), 0.20f);
+    } else if (dark) {
+        sheenCol     = MixColor(baseCol, ImVec4(0.56f, 0.57f, 0.62f, 1.0f), 0.52f);
+        cornerCol    = MixColor(baseCol, ImVec4(0.02f, 0.02f, 0.03f, 1.0f), 0.66f);
+        innerShadCol = ImVec4(0.0f, 0.0f, 0.0f, 0.42f);
+        rimBright    = customRim ? *customRim : ImVec4(0.86f, 0.87f, 0.92f, 0.72f);
+        rimSoft      = customRim ? *customRim : ImVec4(0.32f, 0.33f, 0.38f, 0.36f);
+    } else {
+        sheenCol     = ImVec4(1.00f, 1.00f, 1.00f, 1.00f);
+        cornerCol    = MixColor(baseCol, ImVec4(0.75f, 0.77f, 0.82f, 1.0f), 0.54f);
+        innerShadCol = ImVec4(0.42f, 0.44f, 0.50f, 0.26f);
+        rimBright    = customRim ? *customRim : ImVec4(1.00f, 1.00f, 1.00f, 0.96f);
+        rimSoft      = customRim ? *customRim : ImVec4(0.64f, 0.66f, 0.72f, 0.54f);
+    }
+
+    dl->PathClear();
+    dl->PathRect(pMin, pMax, r, ImDrawFlags_RoundCornersAll);
+    const int n = dl->_Path.Size;
+    if (n >= 3) {
+        const ImVec2 uv = dl->_Data->TexUvWhitePixel;
+        ImVec2 center((pMin.x + pMax.x) * 0.5f, (pMin.y + pMax.y) * 0.5f);
+        dl->PrimReserve(n * 3, n + 1);
+        ImDrawIdx centerIdx = static_cast<ImDrawIdx>(dl->_VtxCurrentIdx);
+        dl->PrimWriteVtx(center, uv, ImGui::ColorConvertFloat4ToU32(sheenCol));
+        for (int i = 0; i < n; ++i) {
+            const ImVec2& pt = dl->_Path[i];
+            float nx = (pt.x - pMin.x) / w;
+            float ny = (pt.y - pMin.y) / h;
+            float d = std::clamp(std::fabs((nx + ny) - 1.0f), 0.0f, 1.0f);
+            float t = d * d * (3.0f - 2.0f * d);
+            ImVec4 vcol = MixColor(sheenCol, cornerCol, t);
+            dl->PrimWriteVtx(pt, uv, ImGui::ColorConvertFloat4ToU32(vcol));
+        }
+        for (int i = 0; i < n; ++i) {
+            ImDrawIdx i0 = static_cast<ImDrawIdx>(centerIdx + 1 + i);
+            ImDrawIdx i1 = static_cast<ImDrawIdx>(centerIdx + 1 + ((i + 1) % n));
+            dl->PrimWriteIdx(centerIdx);
+            dl->PrimWriteIdx(i0);
+            dl->PrimWriteIdx(i1);
+        }
+    }
+    dl->PathClear();
+
+    // 2. Soft concentric inner shadow rings for recessed glass orb volume
+    for (int k = 0; k < 3; ++k) {
+        float inset = Sx(1.3f + k * 1.55f);
+        if (inset * 2.0f >= std::min(w, h) - 2.0f) break;
+        float alphaMul = (k == 0) ? 1.0f : ((k == 1) ? 0.52f : 0.22f);
+        ImVec4 sc = innerShadCol;
+        sc.w *= alphaMul;
+        dl->AddRect(
+            ImVec2(pMin.x + inset, pMin.y + inset),
+            ImVec2(pMax.x - inset, pMax.y - inset),
+            ImGui::ColorConvertFloat4ToU32(sc),
+            std::max(1.0f, r - inset * 0.7f), 0, Sx(1.8f)
+        );
+    }
+
+    // 3. Crisp bright outer specular glass rim
+    int rimStart = dl->VtxBuffer.Size;
+    dl->AddRect(pMin, pMax, IM_COL32(255, 255, 255, 255), r, 0, customRim ? Sx(1.85f) : Sx(1.60f));
+    if (customRim) {
+        ImU32 rc = ImGui::ColorConvertFloat4ToU32(*customRim);
+        for (int i = rimStart; i < dl->VtxBuffer.Size; ++i) dl->VtxBuffer[i].col = rc;
+    } else {
+        for (int i = rimStart; i < dl->VtxBuffer.Size; ++i) {
+            const ImVec2& pt = dl->VtxBuffer[i].pos;
+            float nx = (pt.x - pMin.x) / w;
+            float ny = (pt.y - pMin.y) / h;
+            float d = std::clamp(std::fabs((nx + ny) - 1.0f), 0.0f, 1.0f);
+            float t = std::clamp(d * 0.85f, 0.0f, 1.0f);
+            ImVec4 rc = MixColor(rimBright, rimSoft, t);
+            dl->VtxBuffer[i].col = ImGui::ColorConvertFloat4ToU32(rc);
+        }
+    }
+}
+
+// -------------------- CRISP VECTOR ICONS --------------------
+static void DrawStarIcon(ImDrawList* dl, ImVec2 c, float outerR, ImU32 col, bool filled) {
+    constexpr float kPi = 3.14159265f;
+    float innerR = outerR * 0.44f;
+    ImVec2 pts[10];
+    for (int i = 0; i < 10; ++i) {
+        float ang = -kPi * 0.5f + i * (kPi / 5.0f);
+        float rad = (i % 2 == 0) ? outerR : innerR;
+        pts[i] = ImVec2(c.x + std::cos(ang) * rad, c.y + std::sin(ang) * rad);
+    }
+    if (filled) {
+        for (int i = 0; i < 10; ++i) {
+            dl->AddTriangleFilled(c, pts[i], pts[(i + 1) % 10], col);
+        }
+    } else {
+        dl->AddPolyline(pts, 10, col, ImDrawFlags_Closed, Sx(1.65f));
+    }
+}
+
+static void DrawGearIcon(ImDrawList* dl, ImVec2 c, float r, ImU32 col) {
+    constexpr float kPi = 3.14159265f;
+    const int teeth = 8;
+    float innerR = r * 0.66f;
+    float toothW = r * 0.34f;
+    for (int i = 0; i < teeth; ++i) {
+        float ang = i * (2.0f * kPi / teeth);
+        float ca = std::cos(ang), sa = std::sin(ang);
+        dl->AddLine(
+            ImVec2(c.x + ca * (innerR - 0.5f), c.y + sa * (innerR - 0.5f)),
+            ImVec2(c.x + ca * r, c.y + sa * r),
+            col, toothW
+        );
+    }
+    dl->AddCircle(c, r * 0.54f, col, 22, r * 0.34f);
+}
+
+static void DrawMoonIcon(ImDrawList* dl, ImVec2 c, float r, ImU32 col) {
+    // True crescent quad-strip polygon (works cleanly over any transparent/gradient background!)
+    constexpr float kPi = 3.14159265f;
+    const int segs = 14;
+    float aStart = -kPi * 0.36f;
+    float aEnd   =  kPi * 1.18f;
+    ImVec2 outer[segs + 1];
+    ImVec2 inner[segs + 1];
+    for (int i = 0; i <= segs; ++i) {
+        float t = static_cast<float>(i) / static_cast<float>(segs);
+        float ang = aStart + (aEnd - aStart) * t;
+        outer[i] = ImVec2(c.x + std::cos(ang) * r, c.y + std::sin(ang) * r);
+        float thickness = std::sin(t * kPi); // tapers smoothly to sharp crescent tips!
+        float ri = r * (1.0f - 0.48f * thickness);
+        inner[i] = ImVec2(c.x + std::cos(ang) * ri + r * 0.14f * thickness,
+                          c.y + std::sin(ang) * ri - r * 0.08f * thickness);
+    }
+    for (int i = 0; i < segs; ++i) {
+        dl->AddQuadFilled(outer[i], outer[i + 1], inner[i + 1], inner[i], col);
+    }
+}
+
+static void DrawFullscreenIcon(ImDrawList* dl, ImVec2 c, float h, ImU32 col, bool isExit) {
+    float arm = h * 0.58f;
+    float th = Sx(1.75f);
+    if (!isExit) {
+        // 4 outward-pointing corner brackets
+        dl->AddLine(ImVec2(c.x - h, c.y - h), ImVec2(c.x - h + arm, c.y - h), col, th);
+        dl->AddLine(ImVec2(c.x - h, c.y - h), ImVec2(c.x - h, c.y - h + arm), col, th);
+
+        dl->AddLine(ImVec2(c.x + h, c.y - h), ImVec2(c.x + h - arm, c.y - h), col, th);
+        dl->AddLine(ImVec2(c.x + h, c.y - h), ImVec2(c.x + h, c.y - h + arm), col, th);
+
+        dl->AddLine(ImVec2(c.x - h, c.y + h), ImVec2(c.x - h + arm, c.y + h), col, th);
+        dl->AddLine(ImVec2(c.x - h, c.y + h), ImVec2(c.x - h, c.y + h - arm), col, th);
+
+        dl->AddLine(ImVec2(c.x + h, c.y + h), ImVec2(c.x + h - arm, c.y + h), col, th);
+        dl->AddLine(ImVec2(c.x + h, c.y + h), ImVec2(c.x + h, c.y + h - arm), col, th);
+    } else {
+        // 4 inward-pointing collapse corner brackets
+        float in = h * 0.34f;
+        dl->AddLine(ImVec2(c.x - h, c.y - in), ImVec2(c.x - in, c.y - in), col, th);
+        dl->AddLine(ImVec2(c.x - in, c.y - h), ImVec2(c.x - in, c.y - in), col, th);
+
+        dl->AddLine(ImVec2(c.x + h, c.y - in), ImVec2(c.x + in, c.y - in), col, th);
+        dl->AddLine(ImVec2(c.x + in, c.y - h), ImVec2(c.x + in, c.y - in), col, th);
+
+        dl->AddLine(ImVec2(c.x - h, c.y + in), ImVec2(c.x - in, c.y + in), col, th);
+        dl->AddLine(ImVec2(c.x - in, c.y + h), ImVec2(c.x - in, c.y + in), col, th);
+
+        dl->AddLine(ImVec2(c.x + h, c.y + in), ImVec2(c.x + in, c.y + in), col, th);
+        dl->AddLine(ImVec2(c.x + in, c.y + h), ImVec2(c.x + in, c.y + in), col, th);
+    }
+}
+
 bool DrawGlassButton(AppState& app, const char* label, ImVec2 size, BtnStyle bstyle = BtnStyle::Secondary, bool allowRepeat = false) {
     ImVec2 p = ImGui::GetCursorScreenPos();
     ImDrawList* dl = ImGui::GetWindowDrawList();
@@ -2875,45 +3140,7 @@ bool DrawGlassButton(AppState& app, const char* label, ImVec2 size, BtnStyle bst
         baseCol = MixColor(baseCol, ImVec4(1.0f, 1.0f, 1.0f, 1.0f), dark ? 0.07f : 0.04f);
     }
 
-    if (app.glassButtons) {
-        ImVec4 fillBL, fillTR, rimTL, rimBR;
-        if (colored) {
-            fillBL = MixColor(baseCol, ImVec4(0.0f, 0.0f, 0.0f, 1.0f), 0.10f);
-            fillTR = MixColor(baseCol, ImVec4(1.0f, 1.0f, 1.0f, 1.0f), 0.14f);
-            rimTL  = MixColor(baseCol, ImVec4(1.0f, 1.0f, 1.0f, 1.0f), 0.58f);
-            rimBR  = MixColor(baseCol, ImVec4(0.0f, 0.0f, 0.0f, 1.0f), 0.44f);
-        } else if (dark) {
-            fillBL = MixColor(baseCol, ImVec4(0.0f, 0.0f, 0.0f, 1.0f), 0.30f);
-            fillTR = MixColor(baseCol, ImVec4(1.0f, 1.0f, 1.0f, 1.0f), 0.15f);
-            rimTL  = ImVec4(0.03f, 0.03f, 0.04f, 0.85f);
-            rimBR  = ImVec4(0.60f, 0.60f, 0.66f, 0.56f);
-        } else {
-            fillBL = MixColor(baseCol, ImVec4(0.83f, 0.85f, 0.91f, 1.0f), 0.25f);
-            fillTR = ImVec4(1.0f, 1.0f, 1.0f, 1.0f);
-            rimTL  = ImVec4(1.0f, 1.0f, 1.0f, 0.95f);
-            rimBR  = ImVec4(0.42f, 0.43f, 0.48f, 0.44f);
-        }
-
-        int vtxStart = dl->VtxBuffer.Size;
-        dl->AddRectFilled(p, pMax, IM_COL32(255, 255, 255, 255), rounding);
-        ImGui::ShadeVertsLinearColorGradientKeepAlpha(
-            dl, vtxStart, dl->VtxBuffer.Size,
-            ImVec2(p.x, pMax.y), ImVec2(pMax.x, p.y),
-            ImGui::ColorConvertFloat4ToU32(fillBL), ImGui::ColorConvertFloat4ToU32(fillTR)
-        );
-
-        int rimStart = dl->VtxBuffer.Size;
-        dl->AddRect(p, pMax, IM_COL32(255, 255, 255, 255), rounding, 0, Sx(1.75f));
-        ImGui::ShadeVertsLinearColorGradientKeepAlpha(
-            dl, rimStart, dl->VtxBuffer.Size,
-            ImVec2(p.x, p.y), ImVec2(pMax.x, pMax.y),
-            ImGui::ColorConvertFloat4ToU32(rimTL), ImGui::ColorConvertFloat4ToU32(rimBR)
-        );
-    } else {
-        ImVec4 flatBorder = colored ? baseCol : ImGui::GetStyleColorVec4(ImGuiCol_Border);
-        dl->AddRectFilled(p, pMax, ImGui::ColorConvertFloat4ToU32(baseCol), rounding);
-        dl->AddRect(p, pMax, ImGui::ColorConvertFloat4ToU32(flatBorder), rounding, 0, 1.0f);
-    }
+    DrawLiquidGlassRect(dl, p, pMax, rounding, baseCol, dark, colored, app.glassButtons);
 
     const char* textEnd = ImGui::FindRenderedTextEnd(label);
     if (textEnd > label) {
@@ -3199,33 +3426,13 @@ void DrawStartPage(AppState& app) {
     // Soft drop shadow (especially nice in Light mode, matching mockup)
     if (!dark) {
         dl->AddRectFilled(ImVec2(sMin.x, sMin.y + Sx(3.0f)), ImVec2(sMax.x, sMax.y + Sx(4.0f)),
-                          IM_COL32(0, 0, 0, 26), barR);
+                          IM_COL32(0, 0, 0, 24), barR);
     }
 
-    if (app.glassButtons) {
-        ImVec4 sLeft = (app.theme == ThemeMode::PureBlack)
-                           ? ImVec4(0.06f, 0.06f, 0.07f, 1.0f)
-                           : (dark ? ImVec4(0.11f, 0.11f, 0.13f, 1.0f) : ImVec4(0.80f, 0.81f, 0.84f, 1.0f));
-        ImVec4 sRight = (app.theme == ThemeMode::PureBlack)
-                            ? ImVec4(0.24f, 0.24f, 0.27f, 1.0f)
-                            : (dark ? ImVec4(0.32f, 0.32f, 0.35f, 1.0f) : ImVec4(0.985f, 0.985f, 0.995f, 1.0f));
-        int v0 = dl->VtxBuffer.Size;
-        dl->AddRectFilled(sMin, sMax, IM_COL32(255, 255, 255, 255), barR);
-        ImGui::ShadeVertsLinearColorGradientKeepAlpha(
-            dl, v0, dl->VtxBuffer.Size,
-            ImVec2(sMin.x, sMin.y), ImVec2(sMax.x, sMin.y),
-            ImGui::ColorConvertFloat4ToU32(sLeft), ImGui::ColorConvertFloat4ToU32(sRight)
-        );
-        ImU32 sBorder = dark ? IM_COL32(255, 255, 255, 92) : IM_COL32(150, 152, 164, 150);
-        dl->AddRect(sMin, sMax, sBorder, barR, 0, Sx(1.4f));
-    } else {
-        ImU32 flatBg = (app.theme == ThemeMode::PureBlack)
-                           ? IM_COL32(20, 20, 24, 255)
-                           : (dark ? IM_COL32(34, 34, 39, 255) : IM_COL32(255, 255, 255, 255));
-        ImU32 flatBd = dark ? IM_COL32(255, 255, 255, 42) : IM_COL32(0, 0, 0, 42);
-        dl->AddRectFilled(sMin, sMax, flatBg, barR);
-        dl->AddRect(sMin, sMax, flatBd, barR, 0, 1.2f);
-    }
+    ImVec4 searchBase = (app.theme == ThemeMode::PureBlack)
+                            ? ImVec4(0.11f, 0.11f, 0.13f, 1.0f)
+                            : (dark ? ImVec4(0.17f, 0.17f, 0.19f, 1.0f) : ImVec4(0.96f, 0.96f, 0.98f, 1.0f));
+    DrawLiquidGlassRect(dl, sMin, sMax, barR, searchBase, dark, false, app.glassButtons);
 
     // Zen loading glow animation directly inside the Start Page search bar!
     if (tab->startPageLoading || (tab->loading && tab->loadProgress > 0.01 && tab->loadProgress < 0.995)) {
@@ -3289,28 +3496,7 @@ void DrawStartPage(AppState& app) {
         dl->AddRectFilled(ImVec2(gMin.x, gMin.y + Sx(3.0f)), ImVec2(gMax.x, gMax.y + Sx(4.0f)),
                           IM_COL32(0, 0, 0, 28), barR);
     }
-    if (app.glassButtons) {
-        ImVec4 fillBL = MixColor(acc.color, ImVec4(0.0f, 0.0f, 0.0f, 1.0f), 0.12f);
-        ImVec4 fillTR = MixColor(acc.color, ImVec4(1.0f, 1.0f, 1.0f, 1.0f), 0.16f);
-        ImVec4 rimTL  = MixColor(acc.color, ImVec4(1.0f, 1.0f, 1.0f, 1.0f), 0.58f);
-        ImVec4 rimBR  = MixColor(acc.color, ImVec4(0.0f, 0.0f, 0.0f, 1.0f), 0.42f);
-        int v0 = dl->VtxBuffer.Size;
-        dl->AddRectFilled(gMin, gMax, IM_COL32(255, 255, 255, 255), barR);
-        ImGui::ShadeVertsLinearColorGradientKeepAlpha(
-            dl, v0, dl->VtxBuffer.Size,
-            ImVec2(gMin.x, gMax.y), ImVec2(gMax.x, gMin.y),
-            ImGui::ColorConvertFloat4ToU32(fillBL), ImGui::ColorConvertFloat4ToU32(fillTR)
-        );
-        int r0 = dl->VtxBuffer.Size;
-        dl->AddRect(gMin, gMax, IM_COL32(255, 255, 255, 255), barR, 0, Sx(1.75f));
-        ImGui::ShadeVertsLinearColorGradientKeepAlpha(
-            dl, r0, dl->VtxBuffer.Size,
-            ImVec2(gMin.x, gMin.y), ImVec2(gMax.x, gMax.y),
-            ImGui::ColorConvertFloat4ToU32(rimTL), ImGui::ColorConvertFloat4ToU32(rimBR)
-        );
-    } else {
-        dl->AddRectFilled(gMin, gMax, ImGui::ColorConvertFloat4ToU32(acc.color), barR);
-    }
+    DrawLiquidGlassRect(dl, gMin, gMax, barR, acc.color, dark, true, app.glassButtons);
     ImVec2 goSz = fBold->CalcTextSizeA(Sx(16.0f), FLT_MAX, 0.0f, str.goBtn);
     dl->AddText(fBold, Sx(16.0f),
                 ImVec2(gMin.x + (goW - goSz.x) * 0.5f, gMin.y + (barH - goSz.y) * 0.5f),
@@ -3358,30 +3544,7 @@ void DrawStartPage(AppState& app) {
             dark ? IM_COL32(0, 0, 0, 72) : IM_COL32(0, 0, 0, 34), cardR
         );
 
-        if (app.glassButtons) {
-            ImVec4 fillBL = MixColor(base, ImVec4(0.0f, 0.0f, 0.0f, 1.0f), 0.16f);
-            ImVec4 fillTR = MixColor(base, ImVec4(1.0f, 1.0f, 1.0f, 1.0f), 0.16f);
-            ImVec4 rimTL  = MixColor(base, ImVec4(1.0f, 1.0f, 1.0f, 1.0f), 0.56f);
-            ImVec4 rimBR  = MixColor(base, ImVec4(0.0f, 0.0f, 0.0f, 1.0f), 0.42f);
-
-            int v0 = dl->VtxBuffer.Size;
-            dl->AddRectFilled(cMin, cMax, IM_COL32(255, 255, 255, 255), cardR);
-            ImGui::ShadeVertsLinearColorGradientKeepAlpha(
-                dl, v0, dl->VtxBuffer.Size,
-                ImVec2(cMin.x, cMax.y), ImVec2(cMax.x, cMin.y),
-                ImGui::ColorConvertFloat4ToU32(fillBL), ImGui::ColorConvertFloat4ToU32(fillTR)
-            );
-            int r0 = dl->VtxBuffer.Size;
-            dl->AddRect(cMin, cMax, IM_COL32(255, 255, 255, 255), cardR, 0, Sx(1.65f));
-            ImGui::ShadeVertsLinearColorGradientKeepAlpha(
-                dl, r0, dl->VtxBuffer.Size,
-                ImVec2(cMin.x, cMin.y), ImVec2(cMax.x, cMax.y),
-                ImGui::ColorConvertFloat4ToU32(rimTL), ImGui::ColorConvertFloat4ToU32(rimBR)
-            );
-        } else {
-            dl->AddRectFilled(cMin, cMax, ImGui::ColorConvertFloat4ToU32(base), cardR);
-            dl->AddRect(cMin, cMax, IM_COL32(255, 255, 255, 45), cardR, 0, 1.0f);
-        }
+        DrawLiquidGlassRect(dl, cMin, cMax, cardR, base, dark, true, app.glassButtons);
 
         // Centered frosted favicon badge + crisp site title underneath
         float badgeSz = Sx(28.0f);
@@ -3495,28 +3658,44 @@ void DrawKeyboard(AppState& app) {
         }
     } else {
         float h = Sx(30.0f);
-        if (DrawGlassButton(app, app.typeToPage ? str.typingPage : str.typingUrl,
-                            ImVec2(Sx(84.0f), h),
-                            app.typeToPage ? BtnStyle::Success : BtnStyle::Secondary)) {
-            app.typeToPage = !app.typeToPage;
+        ImDrawList* dl = ImGui::GetWindowDrawList();
+        ImU32 iconCol = ImGui::GetColorU32(ImGuiCol_Text);
+
+        // Screen Off button with crisp vector crescent moon icon
+        {
+            ImVec2 btnPos = ImGui::GetCursorScreenPos();
+            float offW = Sx(128.0f);
+            if (DrawGlassButton(app, "##screen_off", ImVec2(offW, h), BtnStyle::Secondary)) {
+                app.setCinemaMode(true);
+            }
+            ImVec2 ts = ImGui::CalcTextSize(str.cinemaLbl);
+            float iconR = Sx(6.8f);
+            float totalContent = iconR * 2.0f + Sx(7.0f) + ts.x;
+            float startX = btnPos.x + (offW - totalContent) * 0.5f;
+            DrawMoonIcon(dl, ImVec2(startX + iconR, btnPos.y + h * 0.5f), iconR, iconCol);
+            dl->AddText(ImVec2(startX + iconR * 2.0f + Sx(7.0f), btnPos.y + (h - ts.y) * 0.5f), iconCol, str.cinemaLbl);
         }
 
+        // Dedicated Fullscreen / Exit Fullscreen button with crisp vector 4-corner brackets icon!
         ImGui::SameLine(0.0f, Sx(6.0f));
-        char cinLbl[32];
-        std::snprintf(cinLbl, sizeof(cinLbl), "☾ %s##cinema", str.cinemaLbl);
-        if (DrawGlassButton(app, cinLbl, ImVec2(Sx(86.0f), h), BtnStyle::Secondary)) {
-            app.setCinemaMode(true);
+        {
+            ImVec2 btnPos = ImGui::GetCursorScreenPos();
+            const char* fsLbl = app.isFullscreen ? str.exitFsBtn : str.enterFsBtn;
+            float fsW = Sx(122.0f);
+            if (DrawGlassButton(app, "##toggle_fs", ImVec2(fsW, h),
+                                app.isFullscreen ? BtnStyle::Danger : BtnStyle::Secondary)) {
+                app.toggleFullscreenNow();
+            }
+            ImU32 fsCol = app.isFullscreen ? IM_COL32(255, 255, 255, 255) : iconCol;
+            ImVec2 ts = ImGui::CalcTextSize(fsLbl);
+            float iconH = Sx(5.8f);
+            float totalContent = iconH * 2.0f + Sx(7.0f) + ts.x;
+            float startX = btnPos.x + (fsW - totalContent) * 0.5f;
+            DrawFullscreenIcon(dl, ImVec2(startX + iconH, btnPos.y + h * 0.5f), iconH, fsCol, app.isFullscreen);
+            dl->AddText(ImVec2(startX + iconH * 2.0f + Sx(7.0f), btnPos.y + (h - ts.y) * 0.5f), fsCol, fsLbl);
         }
 
-        // Dedicated Fullscreen / Exit Fullscreen button (always accessible on bottom screen!)
-        ImGui::SameLine(0.0f, Sx(6.0f));
-        if (DrawGlassButton(app, app.isFullscreen ? str.exitFsBtn : str.enterFsBtn,
-                            ImVec2(Sx(96.0f), h),
-                            app.isFullscreen ? BtnStyle::Danger : BtnStyle::Secondary)) {
-            app.toggleFullscreenNow();
-        }
-
-        // Zoom - / 80% / + aligned right above keyboard
+        // Zoom - / 80% / + aligned flush right above keyboard
         WebTab* tab = app.currentTab();
         float zoomGroupW = Sx(146.0f);
         float rightX = ImGui::GetCursorPosX() + ImGui::GetContentRegionAvail().x - zoomGroupW;
@@ -3948,6 +4127,38 @@ void DrawSettings(AppState& app) {
 
         ImGui::Dummy(ImVec2(0.0f, Sx(6.0f)));
 
+        // Card: Bottom Screen Auto-Off Timeout (15s / 30s / 1 min / Never)
+        ImGui::PushStyleColor(ImGuiCol_ChildBg, cardBg);
+        ImGui::BeginChild("CardAutoOff", ImVec2(availW, Sx(82.0f)), true, ImGuiWindowFlags_NoScrollbar);
+        ImGui::Text("%s", str.autoOffLbl);
+        float qW = (ImGui::GetContentRegionAvail().x - Sx(18.0f)) / 4.0f;
+        struct OffOpt { const char* lbl; int sec; };
+        const OffOpt kOffs[4] = {
+            {"15s", 15},
+            {"30s", 30},
+            {"1 min", 60},
+            {str.autoOffNever, 0}
+        };
+        for (int i = 0; i < 4; ++i) {
+            if (i > 0) ImGui::SameLine(0.0f, Sx(6.0f));
+            if (optBtn(kOffs[i].lbl, app.bottomAutoOffSec == kOffs[i].sec, qW)) {
+                app.bottomAutoOffSec = kOffs[i].sec;
+                app.lastBottomTouchMs = SDL_GetTicks();
+                app.saveSettings();
+            }
+        }
+        ImGui::EndChild();
+        ImGui::PopStyleColor();
+
+        ImGui::Dummy(ImVec2(0.0f, Sx(6.0f)));
+
+        // Card: Double-tap to wake bottom screen
+        if (toggleCard("CardDtapWake", "##dtap_wake_sw", str.dtapWakeTitle, str.dtapWakeDesc, &app.doubleTapWake)) {
+            app.saveSettings();
+        }
+
+        ImGui::Dummy(ImVec2(0.0f, Sx(6.0f)));
+
         // Card: Exit browser (safely moved here from Row 1!)
         ImGui::PushStyleColor(ImGuiCol_ChildBg, cardBg);
         ImGui::BeginChild("CardExit", ImVec2(availW, Sx(102.0f)), true, ImGuiWindowFlags_NoScrollbar);
@@ -4277,33 +4488,39 @@ void DrawBottomScreen(AppState& app) {
 
     WebTab* tab = app.currentTab();
     float navH = Sx(38.0f);
+    ImDrawList* winDl = ImGui::GetWindowDrawList();
 
-    // Row 1: Navigation + Exact-Height URL Bar (with Zen glow progress) + Clear + GO + Star (aligned flush right!)
-    if (DrawGlassButton(app, "◀", ImVec2(Sx(36), navH)) && tab->webView && webkit_web_view_can_go_back(tab->webView)) {
+    // Row 1: Navigation + URL Bar (accent border when keyboard focused on URL) + Clear + Vector Star + Status Pill (Battery + Clock)
+    if (DrawGlassButton(app, "◀", ImVec2(Sx(34), navH)) && tab->webView && webkit_web_view_can_go_back(tab->webView)) {
         webkit_web_view_go_back(tab->webView);
     }
     ImGui::SameLine(0.0f, Sx(5.0f));
-    if (DrawGlassButton(app, "▶", ImVec2(Sx(36), navH)) && tab->webView && webkit_web_view_can_go_forward(tab->webView)) {
+    if (DrawGlassButton(app, "▶", ImVec2(Sx(34), navH)) && tab->webView && webkit_web_view_can_go_forward(tab->webView)) {
         webkit_web_view_go_forward(tab->webView);
     }
     ImGui::SameLine(0.0f, Sx(5.0f));
-    if (DrawGlassButton(app, "↻", ImVec2(Sx(36), navH)) && tab->webView && !tab->url.empty()) {
+    if (DrawGlassButton(app, "↻", ImVec2(Sx(34), navH)) && tab->webView && !tab->url.empty()) {
         webkit_web_view_reload(tab->webView);
     }
     ImGui::SameLine(0.0f, Sx(6.0f));
 
-    // Exact dynamic calculation so right-most button (★) sits flush with the right margin!
-    const float clearW = Sx(34.0f);
-    const float goW = Sx(50.0f);
+    // Exact dynamic calculation so Status Pill sits flush with the right margin!
+    const float clearW = Sx(32.0f);
     const float starW = Sx(38.0f);
-    const float rightGroupW = clearW + Sx(5.0f) + goW + Sx(5.0f) + starW;
-    float urlW = std::max(Sx(120.0f), ImGui::GetContentRegionAvail().x - rightGroupW - Sx(5.0f));
+    const float statusPillW = (app.battery.percent >= 0) ? Sx(132.0f) : Sx(66.0f);
+    const float rightGroupW = clearW + Sx(5.0f) + starW + Sx(5.0f) + statusPillW;
+    float urlW = std::max(Sx(110.0f), ImGui::GetContentRegionAvail().x - rightGroupW - Sx(5.0f));
 
-    // Exact pixel-matched height with adjacent buttons!
+    // Highlight URL bar border in accent color when keyboard is typing into URL bar (replaces removed "Page" pill!)
+    const bool urlFocused = (!app.typeToPage && !app.editingProfileName && app.mode == DeckMode::Keyboard);
     float inputPadY = std::max(1.0f, (navH - ImGui::GetFontSize()) * 0.5f);
     ImVec2 urlMin = ImGui::GetCursorScreenPos();
     ImGui::SetNextItemWidth(urlW);
     ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(Sx(10.0f), inputPadY));
+    if (urlFocused) {
+        ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(acc.color.x, acc.color.y, acc.color.z, 0.85f));
+        ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, Sx(1.5f));
+    }
     if (ImGui::InputText("##url", app.urlBuf, sizeof(app.urlBuf), ImGuiInputTextFlags_EnterReturnsTrue)) {
         app.editingProfileName = false;
         app.navigate(app.urlBuf);
@@ -4313,29 +4530,32 @@ void DrawBottomScreen(AppState& app) {
         app.typeToPage = false;
         app.mode = DeckMode::Keyboard;
     }
+    if (urlFocused) {
+        ImGui::PopStyleVar();
+        ImGui::PopStyleColor();
+    }
     ImGui::PopStyleVar();
 
     // Zen Browser-style translucent glow progress bar directly inside the URL bar!
     if (tab->loading && tab->loadProgress > 0.01 && tab->loadProgress < 0.995) {
         ImVec2 urlMax = ImGui::GetItemRectMax();
         float progW = (urlMax.x - urlMin.x - 2.0f) * static_cast<float>(std::clamp(tab->loadProgress, 0.06, 1.0));
-        ImDrawList* dl = ImGui::GetWindowDrawList();
         ImU32 colLeft  = ImGui::ColorConvertFloat4ToU32(ImVec4(acc.color.x, acc.color.y, acc.color.z, 0.05f));
         ImU32 colRight = ImGui::ColorConvertFloat4ToU32(ImVec4(acc.color.x, acc.color.y, acc.color.z, 0.36f));
         ImU32 colEdge  = ImGui::ColorConvertFloat4ToU32(ImVec4(acc.color.x, acc.color.y, acc.color.z, 0.92f));
-        dl->PushClipRect(ImVec2(urlMin.x + 1.0f, urlMin.y + 1.0f),
-                         ImVec2(urlMax.x - 1.0f, urlMax.y - 1.0f), true);
-        dl->AddRectFilledMultiColor(
+        winDl->PushClipRect(ImVec2(urlMin.x + 1.0f, urlMin.y + 1.0f),
+                            ImVec2(urlMax.x - 1.0f, urlMax.y - 1.0f), true);
+        winDl->AddRectFilledMultiColor(
             ImVec2(urlMin.x + 1.0f, urlMin.y + 1.0f),
             ImVec2(urlMin.x + 1.0f + progW, urlMax.y - 1.0f),
             colLeft, colRight, colRight, colLeft
         );
-        dl->AddRectFilled(
+        winDl->AddRectFilled(
             ImVec2(urlMin.x + 3.0f, urlMax.y - Sx(3.0f)),
             ImVec2(urlMin.x + 1.0f + progW, urlMax.y - 1.0f),
             colEdge, Sx(2.0f)
         );
-        dl->PopClipRect();
+        winDl->PopClipRect();
     }
 
     ImGui::SameLine(0.0f, Sx(5.0f));
@@ -4345,26 +4565,64 @@ void DrawBottomScreen(AppState& app) {
         app.typeToPage = false;
         app.mode = DeckMode::Keyboard;
     }
+
+    // Crisp Vector Star Bookmark Button (filled gold/accent when current site is already bookmarked!)
     ImGui::SameLine(0.0f, Sx(5.0f));
-    if (DrawGlassButton(app, str.goBtn, ImVec2(goW, navH), BtnStyle::Primary)) {
-        app.editingProfileName = false;
-        app.navigate(app.urlBuf);
-    }
-    ImGui::SameLine(0.0f, Sx(5.0f));
-    if (DrawGlassButton(app, "★", ImVec2(starW, navH))) {
-        bool exists = false;
-        for (const auto& b : app.bookmarks) {
-            if (b.url == tab->url) { exists = true; break; }
+    {
+        bool isBookmarked = false;
+        if (!tab->url.empty()) {
+            for (const auto& b : app.bookmarks) {
+                if (b.url == tab->url) { isBookmarked = true; break; }
+            }
         }
-        if (!exists && !tab->url.empty()) {
-            app.bookmarks.push_back({tab->title.empty() ? ExtractDomain(tab->url) : tab->title, tab->url});
-            app.saveBookmarks();
+        ImVec2 starPos = ImGui::GetCursorScreenPos();
+        if (DrawGlassButton(app, "##star_bm", ImVec2(starW, navH))) {
+            if (!isBookmarked && !tab->url.empty()) {
+                app.bookmarks.push_back({tab->title.empty() ? ExtractDomain(tab->url) : tab->title, tab->url});
+                app.saveBookmarks();
+            }
+            app.mode = DeckMode::Library;
+            app.libSub = LibrarySubTab::Bookmarks;
         }
-        app.mode = DeckMode::Library;
-        app.libSub = LibrarySubTab::Bookmarks;
+        ImU32 starCol = isBookmarked ? ImGui::ColorConvertFloat4ToU32(acc.color) : ImGui::GetColorU32(ImGuiCol_Text);
+        DrawStarIcon(winDl, ImVec2(starPos.x + starW * 0.5f, starPos.y + navH * 0.5f), Sx(9.2f), starCol, isBookmarked);
     }
 
-    // Row 2: Zen-style Rounded Tabs with Favicons & Accent Glow Border + Touch Drag Scroll!
+    // Permanent Zen Status Pill (Drawn Battery Icon + % + Clock) right beside Star in Row 1!
+    ImGui::SameLine(0.0f, Sx(5.0f));
+    {
+        ImVec2 p = ImGui::GetCursorScreenPos();
+        ImVec4 pillBase = (app.theme == ThemeMode::PureBlack)
+                              ? ImVec4(0.07f, 0.07f, 0.085f, 1.0f)
+                              : (dark ? ImVec4(0.12f, 0.12f, 0.138f, 1.0f) : ImVec4(0.96f, 0.96f, 0.98f, 1.0f));
+        DrawLiquidGlassRect(winDl, p, ImVec2(p.x + statusPillW, p.y + navH), Sx(9.0f), pillBase, dark, false, app.glassButtons);
+
+        ImU32 txtCol = ImGui::GetColorU32(ImGuiCol_Text);
+        float curX = p.x + Sx(9.0f);
+        if (app.battery.percent >= 0) {
+            float batW = Sx(21.0f), batH = Sx(12.0f);
+            DrawBatteryIcon(winDl, ImVec2(curX, p.y + (navH - batH) * 0.5f),
+                            batW, batH, app.battery.percent, app.battery.charging, dark);
+            curX += batW + Sx(5.0f);
+
+            char pctBuf[16];
+            std::snprintf(pctBuf, sizeof(pctBuf), "%d%%", app.battery.percent);
+            ImVec2 pctSz = ImGui::CalcTextSize(pctBuf);
+            winDl->AddText(ImVec2(curX, p.y + (navH - pctSz.y) * 0.5f), txtCol, pctBuf);
+            curX += pctSz.x + Sx(7.0f);
+
+            winDl->AddCircleFilled(ImVec2(curX, p.y + navH * 0.5f), Sx(1.6f), ImGui::GetColorU32(ImGuiCol_TextDisabled));
+            curX += Sx(6.0f);
+        }
+
+        ImVec2 clkSz = ImGui::CalcTextSize(app.clockStr.c_str());
+        float clkX = (app.battery.percent >= 0) ? curX : (p.x + (statusPillW - clkSz.x) * 0.5f);
+        winDl->AddText(ImVec2(clkX, p.y + (navH - clkSz.y) * 0.5f), txtCol, app.clockStr.c_str());
+
+        ImGui::Dummy(ImVec2(statusPillW, navH));
+    }
+
+    // Row 2: Liquid Glass Rounded Tabs with Favicons & Accent Glow Border + Touch Drag Scroll!
     ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0, 0, 0, 0));
     ImGui::BeginChild("TabsBar", ImVec2(0, Sx(46)), false, ImGuiWindowFlags_HorizontalScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
     HandleTouchDragScroll(app, false, true);
@@ -4377,35 +4635,21 @@ void DrawBottomScreen(AppState& app) {
         ImVec2 pos = ImGui::GetCursorScreenPos();
         float tabW = Sx(154.0f);
 
-        if (active) {
-            ImVec4 actBg = dark ? ImVec4(0.18f, 0.18f, 0.20f, 1.0f) : ImVec4(1.0f, 1.0f, 1.0f, 1.0f);
-            ImGui::PushStyleColor(ImGuiCol_Button, actBg);
-            ImGui::PushStyleColor(ImGuiCol_Border, acc.color);
-            ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 1.8f);
-        }
-
-        if (ImGui::Button("##tab_btn", ImVec2(tabW, tabH))) {
+        if (ImGui::InvisibleButton("##tab_btn", ImVec2(tabW, tabH))) {
             app.activeTabIdx = i;
+            app.editingProfileName = false;
             app.syncUrlBuf();
             app.updateTabActivityStates();
             app.saveSession();
         }
 
         ImDrawList* dl = ImGui::GetWindowDrawList();
-        if (active) {
-            // Subtle Zen translucent accent gradient inside the active tab!
-            ImU32 gL = ImGui::ColorConvertFloat4ToU32(ImVec4(acc.color.x, acc.color.y, acc.color.z, dark ? 0.18f : 0.14f));
-            ImU32 gR = ImGui::ColorConvertFloat4ToU32(ImVec4(acc.colorSoft.x, acc.colorSoft.y, acc.colorSoft.z, dark ? 0.08f : 0.05f));
-            dl->PushClipRect(ImVec2(pos.x + 2.0f, pos.y + 2.0f), ImVec2(pos.x + tabW - 2.0f, pos.y + tabH - 2.0f), true);
-            dl->AddRectFilledMultiColor(
-                ImVec2(pos.x + 2.0f, pos.y + 2.0f),
-                ImVec2(pos.x + tabW - 2.0f, pos.y + tabH - 2.0f),
-                gL, gR, gR, gL
-            );
-            dl->PopClipRect();
-            ImGui::PopStyleVar();
-            ImGui::PopStyleColor(2);
-        }
+        ImVec4 tabBase = active
+                             ? (dark ? MixColor(ImVec4(0.18f, 0.18f, 0.21f, 1.0f), acc.color, 0.20f)
+                                     : MixColor(ImVec4(1.0f, 1.0f, 1.0f, 1.0f), acc.color, 0.12f))
+                             : ImGui::GetStyleColorVec4(ImGuiCol_Button);
+        DrawLiquidGlassRect(dl, pos, ImVec2(pos.x + tabW, pos.y + tabH), Sx(9.0f),
+                            tabBase, dark, false, app.glassButtons, active ? &acc.color : nullptr);
 
         DrawFaviconAt(app, dl, app.tabs[i]->url,
                       ImVec2(pos.x + Sx(9.0f), pos.y + (tabH - Sx(20.0f)) * 0.5f), Sx(20.0f));
@@ -4417,7 +4661,7 @@ void DrawBottomScreen(AppState& app) {
 
         if (app.tabs.size() > 1) {
             ImGui::SameLine(0.0f, Sx(3.0f));
-            if (ImGui::Button("✕##close_tab", ImVec2(Sx(28.0f), tabH))) {
+            if (DrawGlassButton(app, "✕##close_tab", ImVec2(Sx(28.0f), tabH))) {
                 app.closeTab(i);
                 ImGui::PopID();
                 break;
@@ -4426,18 +4670,17 @@ void DrawBottomScreen(AppState& app) {
         ImGui::PopID();
     }
     ImGui::SameLine(0.0f, Sx(6.0f));
-    if (ImGui::Button("+##new_tab", ImVec2(Sx(40.0f), tabH))) {
+    if (DrawGlassButton(app, "+##new_tab", ImVec2(Sx(40.0f), tabH))) {
         app.newTab();
     }
     ImGui::EndChild();
     ImGui::PopStyleColor();
 
-    // Row 3: Mode Switcher [Teclado] [Favoritos] [⚙]  +  Permanent Status Pill [🔋 85%  21:05]
+    // Row 3: Spacious Mode Switcher [Teclado] [Biblioteca] [⚙] (with crisp large vector gear!)
     const float row3H = Sx(35.0f);
-    const float gearW = Sx(44.0f);
-    const float statusPillW = (app.battery.percent >= 0) ? Sx(138.0f) : Sx(68.0f);
+    const float gearW = Sx(52.0f);
     const float fullW = ImGui::GetContentRegionAvail().x;
-    const float modeW = (fullW - gearW - statusPillW - Sx(18.0f)) * 0.5f;
+    const float modeW = (fullW - gearW - Sx(12.0f)) * 0.5f;
 
     auto modeBtn = [&](const char* name, DeckMode m, float w) {
         bool active = (app.mode == m);
@@ -4450,52 +4693,28 @@ void DrawBottomScreen(AppState& app) {
     ImGui::SameLine(0.0f, Sx(6.0f));
     modeBtn(str.tabLibrary, DeckMode::Library, modeW);
     ImGui::SameLine(0.0f, Sx(6.0f));
-    modeBtn("⚙", DeckMode::Settings, gearW);
-
-    // Permanent Zen Status Pill (Drawn Battery Icon + % + Clock) always visible in every mode!
-    ImGui::SameLine(0.0f, Sx(6.0f));
     {
-        ImVec2 p = ImGui::GetCursorScreenPos();
-        ImDrawList* dl = ImGui::GetWindowDrawList();
-        ImU32 pillBg = (app.theme == ThemeMode::PureBlack)
-                           ? IM_COL32(16, 16, 20, 255)
-                           : (dark ? IM_COL32(28, 28, 32, 255) : IM_COL32(255, 255, 255, 255));
-        ImU32 pillBorder = dark ? IM_COL32(255, 255, 255, 26) : IM_COL32(0, 0, 0, 28);
-        dl->AddRectFilled(p, ImVec2(p.x + statusPillW, p.y + row3H), pillBg, Sx(9.0f));
-        dl->AddRect(p, ImVec2(p.x + statusPillW, p.y + row3H), pillBorder, Sx(9.0f), 0, 1.0f);
-
-        ImU32 txtCol = ImGui::GetColorU32(ImGuiCol_Text);
-        float curX = p.x + Sx(10.0f);
-        if (app.battery.percent >= 0) {
-            float batW = Sx(22.0f), batH = Sx(12.0f);
-            DrawBatteryIcon(dl, ImVec2(curX, p.y + (row3H - batH) * 0.5f),
-                            batW, batH, app.battery.percent, app.battery.charging, dark);
-            curX += batW + Sx(5.0f);
-
-            char pctBuf[16];
-            std::snprintf(pctBuf, sizeof(pctBuf), "%d%%", app.battery.percent);
-            ImVec2 pctSz = ImGui::CalcTextSize(pctBuf);
-            dl->AddText(ImVec2(curX, p.y + (row3H - pctSz.y) * 0.5f), txtCol, pctBuf);
-            curX += pctSz.x + Sx(8.0f);
-
-            // Subtle vertical divider dot
-            dl->AddCircleFilled(ImVec2(curX, p.y + row3H * 0.5f), Sx(1.6f), ImGui::GetColorU32(ImGuiCol_TextDisabled));
-            curX += Sx(7.0f);
+        bool active = (app.mode == DeckMode::Settings);
+        ImVec2 gPos = ImGui::GetCursorScreenPos();
+        if (DrawGlassButton(app, "##settings_btn", ImVec2(gearW, row3H), active ? BtnStyle::Primary : BtnStyle::Secondary)) {
+            app.mode = DeckMode::Settings;
         }
-
-        ImVec2 clkSz = ImGui::CalcTextSize(app.clockStr.c_str());
-        float clkX = (app.battery.percent >= 0) ? curX : (p.x + (statusPillW - clkSz.x) * 0.5f);
-        dl->AddText(ImVec2(clkX, p.y + (row3H - clkSz.y) * 0.5f), txtCol, app.clockStr.c_str());
-
-        ImGui::Dummy(ImVec2(statusPillW, row3H));
+        ImU32 gearCol = active ? ImGui::ColorConvertFloat4ToU32(acc.textOnAccent) : ImGui::GetColorU32(ImGuiCol_Text);
+        DrawGearIcon(winDl, ImVec2(gPos.x + gearW * 0.5f, gPos.y + row3H * 0.5f), Sx(8.8f), gearCol);
     }
 
-    // Row 4: Dynamic Deck Area
+    // Row 4: Dynamic Deck Area (explicitly push theme ChildBg every frame so theme colors can NEVER invert!)
+    ImVec4 deckBg = (app.theme == ThemeMode::PureBlack)
+                        ? ImVec4(0.047f, 0.047f, 0.055f, 1.00f)
+                        : (dark ? ImVec4(0.114f, 0.114f, 0.125f, 1.00f)
+                                : ImVec4(0.905f, 0.905f, 0.922f, 1.00f));
+    ImGui::PushStyleColor(ImGuiCol_ChildBg, deckBg);
     ImGui::BeginChild("DeckArea", ImVec2(0, 0), true, ImGuiWindowFlags_NoScrollbar);
     if (app.mode == DeckMode::Keyboard) DrawKeyboard(app);
     else if (app.mode == DeckMode::Library) DrawLibrary(app);
     else DrawSettings(app);
     ImGui::EndChild();
+    ImGui::PopStyleColor();
 
     ImGui::End();
 }
@@ -4672,7 +4891,7 @@ int main(int argc, char** argv) {
         app.filterStore = webkit_user_content_filter_store_new((app.dataDir + "/filters").c_str());
         GBytes* ruleBytes = g_bytes_new_static(kAdBlockRulesJson, std::strlen(kAdBlockRulesJson));
         webkit_user_content_filter_store_save(
-            app.filterStore, "banana-adblock-011", ruleBytes, nullptr,
+            app.filterStore, "banana-adblock-012", ruleBytes, nullptr,
             +[](GObject* src, GAsyncResult* res, gpointer ud) {
                 auto* a = static_cast<AppState*>(ud);
                 GError* err = nullptr;
@@ -4852,6 +5071,7 @@ int main(int argc, char** argv) {
     app.battery = ReadBatteryStatus();
     app.lastSysPollMs = SDL_GetTicks();
     app.lastActivityMs = SDL_GetTicks();
+    app.lastBottomTouchMs = SDL_GetTicks();
     app.restoreSessionOrDefault();
 
     uint32_t lastRenderMs = 0;
@@ -4875,9 +5095,13 @@ int main(int argc, char** argv) {
             app.hibernateInactiveTabs();
         }
 
-        // Apply debounced zoom & smart temporary CPU boost while loading
+        // Apply debounced zoom, auto-sleep bottom screen & smart temporary CPU boost while loading
         WebTab* curTab = app.currentTab();
         app.cpuBoost.update(curTab->loading || curTab->startPageLoading, now);
+        if (app.bottomAutoOffSec > 0 && !app.cinemaMode && !app.editingProfileName &&
+            (now - app.lastBottomTouchMs >= static_cast<uint32_t>(app.bottomAutoOffSec) * 1000u)) {
+            app.setCinemaMode(true);
+        }
         if (curTab->zoomDirty && now >= curTab->zoomApplyAtMs) {
             curTab->zoomDirty = false;
             if (!app.isFullscreen && curTab->webView) {
