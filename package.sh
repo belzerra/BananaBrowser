@@ -1,8 +1,8 @@
 #!/bin/sh
 set -e
 
-rm -rf /out/lib /out/lib-wpe-mesa /out/dri /out/gbm /out/egl_vendor.d /out/wpe-exec /out/gio-modules /out/fonts /out/xkb /out/mime /out/glib-schemas /out/gstreamer-1.0 /out/gdk-pixbuf-loaders /out/gst-plugin-scanner /out/BananaBrowse
-mkdir -p /out/lib /out/lib-wpe-mesa /out/dri /out/gbm /out/egl_vendor.d /out/wpe-exec /out/gio-modules /out/fonts /out/xkb /out/mime /out/glib-schemas /out/gstreamer-1.0 /out/gdk-pixbuf-loaders
+rm -rf /out/lib /out/lib-wpe-mesa /out/dri /out/gbm /out/egl_vendor.d /out/wpe-exec /out/gio-modules /out/fonts /out/fontconfig /out/xkb /out/mime /out/glib-schemas /out/gstreamer-1.0 /out/gdk-pixbuf-loaders /out/gst-plugin-scanner /out/BananaBrowse
+mkdir -p /out/lib /out/lib-wpe-mesa /out/dri /out/gbm /out/egl_vendor.d /out/wpe-exec /out/gio-modules /out/fonts /out/fontconfig/conf.d /out/xkb /out/mime /out/glib-schemas /out/gstreamer-1.0 /out/gdk-pixbuf-loaders
 
 rm -f /out/BananaBrowser
 cp /work/build-arm64/BananaBrowser /out/BananaBrowser
@@ -11,13 +11,28 @@ rm -f /out/wpe-exec/MiniBrowser
 cp -a /usr/lib/aarch64-linux-gnu/gio/modules/. /out/gio-modules/ 2>/dev/null || true
 cp -L /etc/ssl/certs/ca-certificates.crt /out/ca-certificates.crt
 cp -a /usr/share/fonts/truetype/dejavu/*.ttf /out/fonts/ 2>/dev/null || true
+for fc in /etc/fonts/conf.d/*.conf; do
+  [ -e "$fc" ] || continue
+  bn=$(basename "$fc")
+  case "$bn" in
+    50-user.conf|51-local.conf|10-sub-pixel-*.conf) continue ;;
+  esac
+  cp -L "$fc" "/out/fontconfig/conf.d/$bn" 2>/dev/null || true
+done
 cp -a /usr/share/X11/xkb/. /out/xkb/ 2>/dev/null || true
 cp -a /usr/share/mime/. /out/mime/ 2>/dev/null || true
 cp -a /usr/share/glib-2.0/schemas/. /out/glib-schemas/ 2>/dev/null || true
 
-# GStreamer audio/video/GL codec plugins + scanner (exclude heavy CPU AV1 libgstaom)
+# GStreamer audio/video/GL codec plugins + scanner (exclude heavy CPU AV1 libgstaom and non-ARM PC GPU/bus drivers)
 cp -a /usr/lib/aarch64-linux-gnu/gstreamer-1.0/*.so /out/gstreamer-1.0/ 2>/dev/null || true
-rm -f /out/gstreamer-1.0/libgstaom.so
+rm -f /out/gstreamer-1.0/libgstaom.so \
+      /out/gstreamer-1.0/libgstvulkan.so \
+      /out/gstreamer-1.0/libgstva.so \
+      /out/gstreamer-1.0/libgstnvcodec.so \
+      /out/gstreamer-1.0/libgstdecklink.so \
+      /out/gstreamer-1.0/libgst1394.so \
+      /out/gstreamer-1.0/libgstdc1394.so \
+      /out/gstreamer-1.0/libgstjack.so
 GST_SCANNER="/usr/lib/aarch64-linux-gnu/gstreamer1.0/gstreamer-1.0/gst-plugin-scanner"
 if [ -f "$GST_SCANNER" ]; then
   cp -L "$GST_SCANNER" /out/gst-plugin-scanner
@@ -39,6 +54,7 @@ cat > /out/fonts.conf << "EOF"
 <fontconfig>
   <dir>/data/roms/ports/BananaBrowser/fonts</dir>
   <dir>/usr/share/fonts</dir>
+  <include ignore_missing="yes">/data/roms/ports/BananaBrowser/fontconfig/conf.d</include>
   <cachedir>/tmp/banana-fc-cache</cachedir>
 </fontconfig>
 EOF

@@ -40,7 +40,7 @@ namespace fs = std::filesystem;
 
 namespace {
 
-constexpr const char* kAppVersion = "0.1.3";
+constexpr const char* kAppVersion = "0.1.4";
 
 // Dynamic dual-panel geometry (auto-adapts to RG DS 640x480 and RG DS+ higher 4:3 panels)
 int g_panelW = 640;
@@ -57,10 +57,10 @@ inline void EvalJs(WebKitWebView* view, const char* js) {
     webkit_web_view_evaluate_javascript(view, js, -1, nullptr, nullptr, nullptr, nullptr, nullptr);
 }
 
-// Honest Linux WebKit/Safari 18.4 UAs matching WPE WebKit 2.48.3 + Linux aarch64 (avoids m.youtube & Cloudflare UA contradictions)
+// Upstream WPE WebKit 2.48 Mobile & Desktop UAs (honest AppleWebKit/605.1.15 for Cloudflare + avoids iOS 18 Safari JS path on m.youtube.com)
 constexpr const char* kMobileUserAgent =
-    "Mozilla/5.0 (Linux; Mobile) AppleWebKit/605.1.15 "
-    "(KHTML, like Gecko) Version/18.4 Mobile Safari/605.1.15";
+    "Mozilla/5.0 (Linux; Android 14) AppleWebKit/605.1.15 "
+    "(KHTML, like Gecko) Version/60.5 Mobile Safari/605.1.15";
 
 constexpr const char* kDesktopUserAgent =
     "Mozilla/5.0 (X11; Linux aarch64) AppleWebKit/605.1.15 "
@@ -413,24 +413,37 @@ constexpr const char* kBaseUxJs = R"JS(
   }
 
   function restoreVideoOverrides(v) {
+    var shouldResume = !!(v.__bananaWasPlayingBeforeExit || (!v.paused && !v.ended));
+    delete v.__bananaWasPlayingBeforeExit;
     if (typeof v.__bananaOrigStyle === 'string') {
       v.setAttribute('style', v.__bananaOrigStyle);
     } else {
       v.removeAttribute('style');
     }
     delete v.__bananaOrigStyle;
-    // Force immediate hardware DMA-BUF video layer repaint + YouTube player relayout so video NEVER stays black after exiting fullscreen!
+    function tryResume() {
+      if (shouldResume && v.paused && !v.ended) {
+        try {
+          var p = v.play();
+          if (p && p.catch) p.catch(function(){});
+        } catch(e) {}
+      }
+    }
+    // Force immediate hardware DMA-BUF video layer repaint + YouTube player relayout + auto-resume if YouTube Desktop paused on exit!
     v.style.opacity = '0.999';
     requestAnimationFrame(function() {
       v.style.removeProperty('opacity');
       try { window.dispatchEvent(new Event('resize')); } catch(e) {}
+      tryResume();
     });
     setTimeout(function() {
       try { window.dispatchEvent(new Event('resize')); } catch(e) {}
-    }, 90);
+      tryResume();
+    }, 80);
     setTimeout(function() {
       try { window.dispatchEvent(new Event('resize')); } catch(e) {}
-    }, 240);
+      tryResume();
+    }, 220);
   }
 
   function applyVideoTransform() {
@@ -520,6 +533,10 @@ constexpr const char* kBaseUxJs = R"JS(
     window.__bananaSetFs(true);
   };
   window.__bananaExitFs = function() {
+    var vids = document.querySelectorAll('video');
+    for (var i = 0; i < vids.length; i++) {
+      vids[i].__bananaWasPlayingBeforeExit = (!vids[i].paused && !vids[i].ended);
+    }
     window.__bananaFsFlag = false;
     try { if (document.fullscreenElement && document.exitFullscreen) document.exitFullscreen(); } catch(e) {}
     try { if (document.webkitFullscreenElement && document.webkitExitFullscreen) document.webkitExitFullscreen(); } catch(e) {}
@@ -631,25 +648,26 @@ std::string BuildYouTubeQualityJs(int maxHeight) {
   if (window.MediaSource) wrapMse(window.MediaSource);
   if (window.ManagedMediaSource) wrapMse(window.ManagedMediaSource);
 
-  // Soft hint via MediaCapabilities: mark >MAX_H / >30fps / VP9 / AV1 as not smooth/powerEfficient so ABR picks 480p/360p H.264 cleanly!
+  // Instant zero-stall MediaCapabilities hint: avoids spawning 30+ concurrent GStreamer decoder pipelines on m.youtube.com startup!
   if (navigator.mediaCapabilities && navigator.mediaCapabilities.decodingInfo) {
     var origDecode = navigator.mediaCapabilities.decodingInfo.bind(navigator.mediaCapabilities);
     navigator.mediaCapabilities.decodingInfo = function(cfg) {
       if (cfg && cfg.video) {
         var ct = (cfg.video.contentType || '').toLowerCase();
-        var isAv1 = (ct.indexOf('av01') !== -1 || ct.indexOf('av1') !== -1);
-        if (isAv1) {
+        if (ct.indexOf('av01') !== -1 || ct.indexOf('av1') !== -1) {
           return Promise.resolve({supported: false, smooth: false, powerEfficient: false});
         }
-        var tooTall = (cfg.video.height && cfg.video.height > MAX_H);
-        var tooFast = (cfg.video.framerate && cfg.video.framerate > MAX_FPS);
+        var tooTall = !!(cfg.video.height && cfg.video.height > MAX_H);
+        var tooFast = !!(cfg.video.framerate && cfg.video.framerate > MAX_FPS);
         var isVp9 = (ct.indexOf('vp9') !== -1 || ct.indexOf('vp09') !== -1);
-        if (tooTall || tooFast || isVp9) {
-          return origDecode(cfg).then(function(info) {
-            return {supported: !!(info && info.supported), smooth: false, powerEfficient: false};
-          }).catch(function() {
-            return {supported: true, smooth: false, powerEfficient: false};
-          });
+        if (ct.indexOf('avc1') !== -1 || ct.indexOf('h264') !== -1 || isVp9) {
+          var fast = (!tooTall && !tooFast && !isVp9);
+          return Promise.resolve({supported: true, smooth: fast, powerEfficient: fast});
+        }
+      } else if (cfg && cfg.audio && !cfg.video) {
+        var act = (cfg.audio.contentType || '').toLowerCase();
+        if (act.indexOf('mp4a') !== -1 || act.indexOf('opus') !== -1 || act.indexOf('vorbis') !== -1) {
+          return Promise.resolve({supported: true, smooth: true, powerEfficient: true});
         }
       }
       return origDecode(cfg);
@@ -1751,6 +1769,11 @@ struct AppState {
     uint32_t lastTopTapUpMs = 0;
     float scrollVelX = 0.0f;
     float scrollVelY = 0.0f;
+    double pendingScrollDx = 0.0;
+    double pendingScrollDy = 0.0;
+    int pendingScrollX = -1;
+    int pendingScrollY = -1;
+    std::string liveDataDir;
 
     bool isDarkUi() const { return theme != ThemeMode::ZenLight; }
 
@@ -2556,6 +2579,8 @@ static void DispatchTopTouch(AppState& app, float x, float y, bool down, bool pr
         bool wasGliding = (std::hypot(app.scrollVelX, app.scrollVelY) > 2.5f);
         app.scrollVelX = 0.0f;
         app.scrollVelY = 0.0f;
+        app.pendingScrollDx = 0.0;
+        app.pendingScrollDy = 0.0;
 
         if (ms - app.lastTopTapUpMs < 150 && !wasGliding) {
             app.topTouchActive = false;
@@ -2580,9 +2605,15 @@ static void DispatchTopTouch(AppState& app, float x, float y, bool down, bool pr
             app.topDragging = true;
         }
         if (app.topDragging && (std::abs(dx) >= 0.8f || std::abs(dy) >= 0.8f)) {
-            double sx = static_cast<double>(dx) * 1.45;
+            // Vertical axis lock: eliminates micro horizontal jitter/reflow when swiping up/down!
+            float effDx = (std::abs(dy) > 1.8f * std::abs(dx)) ? 0.0f : dx;
+            double sx = static_cast<double>(effDx) * 1.45;
             double sy = static_cast<double>(dy) * 1.45;
-            app.dispatchSmoothScroll(sx, sy, ix, iy);
+            // Coalesce raw 120-250Hz evdev packets into 1 smooth scroll per 60Hz VSync frame!
+            app.pendingScrollDx += sx;
+            app.pendingScrollDy += sy;
+            app.pendingScrollX = ix;
+            app.pendingScrollY = iy;
             app.scrollVelX = app.scrollVelX * 0.45f + static_cast<float>(sx) * 0.55f;
             app.scrollVelY = app.scrollVelY * 0.45f + static_cast<float>(sy) * 0.55f;
             app.topLastX = x;
@@ -2605,6 +2636,9 @@ static void DispatchTopTouch(AppState& app, float x, float y, bool down, bool pr
             wpe_view_backend_dispatch_touch_event(t->wpeBackend, &evDown);
             wpe_view_backend_dispatch_touch_event(t->wpeBackend, &evUp);
         } else {
+            if (std::abs(app.scrollVelY) > 1.8f * std::abs(app.scrollVelX)) {
+                app.scrollVelX = 0.0f;
+            }
             app.scrollVelX = std::clamp(app.scrollVelX * 1.25f, -55.0f, 55.0f);
             app.scrollVelY = std::clamp(app.scrollVelY * 1.25f, -65.0f, 65.0f);
         }
@@ -4458,6 +4492,15 @@ void DrawSettings(AppState& app) {
                     0, nullptr, nullptr, nullptr
                 );
             }
+            std::error_code ec;
+            fs::remove_all(app.dataDir + "/webdata", ec);
+            fs::remove(app.dataDir + "/cookies.sqlite", ec);
+            fs::remove(app.dataDir + "/cookies.sqlite-wal", ec);
+            fs::remove(app.dataDir + "/cookies.sqlite-shm", ec);
+            if (!app.liveDataDir.empty()) {
+                std::ofstream marker(app.liveDataDir + "/.cleared", std::ios::trunc);
+                marker << "1\n";
+            }
             app.clearedToastUntil = SDL_GetTicks() + 2500;
         }
         if (SDL_GetTicks() < app.clearedToastUntil) {
@@ -4775,7 +4818,7 @@ void LoadFonts(AppState& app) {
     builder.AddRanges(io.Fonts->GetGlyphRangesDefault());
     static const ImWchar kLatinExt[] = { 0x00A0, 0x00FF, 0 };
     builder.AddRanges(kLatinExt);
-    builder.AddText("◀▶▲▼↻★⚙✕⌫⇧−+•…☾↓◈◎◆▣");
+    builder.AddText("◀▶▲▼↻★⚙✕⌫⇧−+•…☾↓◈◎◆▣—");
     builder.BuildRanges(&ranges);
 
     const char* regPath = "./fonts/DejaVuSans.ttf";
@@ -4815,8 +4858,14 @@ int main(int argc, char** argv) {
     app.downloadDir = fs::exists("/data") ? "/data/Downloads" : "./userdata/downloads";
     app.loadSettings();
 
-    // Keep webcache in fast RAM (/tmp tmpfs): FAT32/exFAT SD partitions do NOT support POSIX hard links required by WebKit NetworkCache!
-    std::string webDataDir = app.dataDir + "/webdata";
+    // Stage SQLite cookies & webdata in RAM (/tmp/banana-live-data) when provided by launch.sh to eliminate FAT32 microSD fsync() stalls!
+    const char* liveDataEnv = (!headlessTest) ? std::getenv("BANANA_LIVE_DATA_DIR") : nullptr;
+    if (liveDataEnv && liveDataEnv[0] != '\0') {
+        app.liveDataDir = liveDataEnv;
+    }
+    std::string storageBaseDir = app.liveDataDir.empty() ? app.dataDir : app.liveDataDir;
+    std::string webDataDir = storageBaseDir + "/webdata";
+    std::string cookiesDbPath = storageBaseDir + "/cookies.sqlite";
     std::string webCacheDir = "/tmp/banana-browser-cache/webcache";
     fs::create_directories(webDataDir);
     fs::create_directories(webCacheDir);
@@ -4850,7 +4899,7 @@ int main(int argc, char** argv) {
         if (cm) {
             webkit_cookie_manager_set_persistent_storage(
                 cm,
-                (app.dataDir + "/cookies.sqlite").c_str(),
+                cookiesDbPath.c_str(),
                 WEBKIT_COOKIE_PERSISTENT_STORAGE_SQLITE
             );
             webkit_cookie_manager_set_accept_policy(cm, WEBKIT_COOKIE_POLICY_ACCEPT_ALWAYS);
@@ -4943,7 +4992,7 @@ int main(int argc, char** argv) {
         app.filterStore = webkit_user_content_filter_store_new((app.dataDir + "/filters").c_str());
         GBytes* ruleBytes = g_bytes_new_static(kAdBlockRulesJson, std::strlen(kAdBlockRulesJson));
         webkit_user_content_filter_store_save(
-            app.filterStore, "banana-adblock-013", ruleBytes, nullptr,
+            app.filterStore, "banana-adblock-014", ruleBytes, nullptr,
             +[](GObject* src, GAsyncResult* res, gpointer ud) {
                 auto* a = static_cast<AppState*>(ud);
                 GError* err = nullptr;
@@ -5138,6 +5187,14 @@ int main(int argc, char** argv) {
         PollTouchDevices(touchDevs, app);
 
         uint32_t now = SDL_GetTicks();
+
+        // Flush coalesced 60Hz touch drag scroll (1 smooth-scroll dispatch per frame instead of 120-250Hz packet flood!)
+        if (std::abs(app.pendingScrollDx) > 0.01 || std::abs(app.pendingScrollDy) > 0.01) {
+            app.dispatchSmoothScroll(app.pendingScrollDx, app.pendingScrollDy, app.pendingScrollX, app.pendingScrollY);
+            app.pendingScrollDx = 0.0;
+            app.pendingScrollDy = 0.0;
+            app.lastActivityMs = now;
+        }
 
         // Update clock, battery & background tab hibernation every 10 seconds
         if (now - app.lastSysPollMs >= 10000) {
