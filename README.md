@@ -13,7 +13,8 @@ Native dual-screen web browser built specifically for **BananaOS (BananaLinux)**
 - **Dual-Screen Native Architecture:**
   - Automatically adapts to BananaOS `SDL_BANANA_PANELS` dual-panel resolution (`640×480 × 2` on RG DS, auto-scales on RG DS+).
   - Direct Linux `evdev` touchscreen driver with permanent RG DS DTB I2C mapping (`fe5c0000` top / `fe5e0000` bottom).
-- **Zen-Inspired Bottom UI:**
+- **Zen-Inspired UI & Custom Start Page:**
+  - **Custom New Tab Start Page:** Dot-grid theme-aware dashboard on the top screen with time-of-day greeting, user profile avatar (auto-synced from logged-in Google/YouTube/Gmail or custom `userdata/avatar.png`), live-synced search bar with embedded loading animation and smooth background-load page handoff, and colorful Liquid Glass / Flat bookmark cards (can be toggled off in Settings → Browsing).
   - **3 Themes:** Zen Dark (deep charcoal), Pure Black, and Light.
   - **8 Accent Colors:** Banana, Blue, Cyan, Green, Purple, Pink, Orange, Red.
   - **Liquid Glass / Flat** button style toggle.
