@@ -49,7 +49,7 @@ Native dual-screen web browser built specifically for **BananaOS (BananaLinux)**
 
 ## 📦 Installation on BananaOS (RG DS)
 
-1. Download the latest **`BananaBrowser-x.x.x-RGDS.zip`** from [**Releases**](https://github.com/andersonlbm/BananaBrowser/releases).
+1. Download the latest **`BananaBrowser-x.x.x-RGDS.zip`** from [**Releases**](https://github.com/belzerra/BananaBrowser/releases).
 2. Plug your BananaOS SD card into your PC.
 3. Extract the contents directly into `/roms/ports/` so you have:
    - `/roms/ports/BananaBrowser.sh`
