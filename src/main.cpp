@@ -40,7 +40,7 @@ namespace fs = std::filesystem;
 
 namespace {
 
-constexpr const char* kAppVersion = "0.1.0";
+constexpr const char* kAppVersion = "0.1.1";
 
 // Dynamic dual-panel geometry (auto-adapts to RG DS 640x480 and RG DS+ higher 4:3 panels)
 int g_panelW = 640;
@@ -57,13 +57,13 @@ inline void EvalJs(WebKitWebView* view, const char* js) {
     webkit_web_view_evaluate_javascript(view, js, -1, nullptr, nullptr, nullptr, nullptr, nullptr);
 }
 
-// Honest WebKit/Safari 18.4 UA matching WPE WebKit 2.48.3 capabilities
+// Honest Linux WebKit/Safari 18.4 UAs matching WPE WebKit 2.48.3 + Linux aarch64 (avoids m.youtube & Cloudflare UA contradictions)
 constexpr const char* kMobileUserAgent =
-    "Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/605.1.15 "
-    "(KHTML, like Gecko) Version/18.4 Mobile/15E148 Safari/604.1";
+    "Mozilla/5.0 (Linux; Mobile) AppleWebKit/605.1.15 "
+    "(KHTML, like Gecko) Version/18.4 Mobile Safari/605.1.15";
 
 constexpr const char* kDesktopUserAgent =
-    "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_7) AppleWebKit/605.1.15 "
+    "Mozilla/5.0 (X11; Linux aarch64) AppleWebKit/605.1.15 "
     "(KHTML, like Gecko) Version/18.4 Safari/605.1.15";
 
 // Native WebKit Content Blocker JSON rules (NO regex disjunctions like (a|b))
@@ -141,162 +141,6 @@ constexpr const char* kAdBlockJs = R"JS(
 })();
 )JS";
 
-// Lightweight ES2023/ES2024 polyfills injected at DOCUMENT_START (fixes Telegram Web A, Discord, etc. on WebKit 2.38)
-constexpr const char* kPolyfillJs = R"JS(
-(function() {
-  if (window.__bananaPolyfillsInstalled) return;
-  window.__bananaPolyfillsInstalled = true;
-  if (!Object.hasOwn) {
-    Object.hasOwn = function(o, k) { return Object.prototype.hasOwnProperty.call(o, k); };
-  }
-  if (!Promise.withResolvers) {
-    Promise.withResolvers = function() {
-      var resolve, reject;
-      var promise = new Promise(function(res, rej) { resolve = res; reject = rej; });
-      return { promise: promise, resolve: resolve, reject: reject };
-    };
-  }
-  if (!Array.prototype.findLast) {
-    Object.defineProperty(Array.prototype, 'findLast', {
-      configurable: true, writable: true,
-      value: function(fn, thisArg) {
-        for (var i = this.length - 1; i >= 0; i--) {
-          if (fn.call(thisArg, this[i], i, this)) return this[i];
-        }
-        return undefined;
-      }
-    });
-  }
-  if (!Array.prototype.findLastIndex) {
-    Object.defineProperty(Array.prototype, 'findLastIndex', {
-      configurable: true, writable: true,
-      value: function(fn, thisArg) {
-        for (var i = this.length - 1; i >= 0; i--) {
-          if (fn.call(thisArg, this[i], i, this)) return i;
-        }
-        return -1;
-      }
-    });
-  }
-  if (!Array.prototype.toSorted) {
-    Object.defineProperty(Array.prototype, 'toSorted', {
-      configurable: true, writable: true,
-      value: function(cmp) { return this.slice().sort(cmp); }
-    });
-  }
-  if (!Array.prototype.toReversed) {
-    Object.defineProperty(Array.prototype, 'toReversed', {
-      configurable: true, writable: true,
-      value: function() { return this.slice().reverse(); }
-    });
-  }
-  if (!Array.prototype.toSpliced) {
-    Object.defineProperty(Array.prototype, 'toSpliced', {
-      configurable: true, writable: true,
-      value: function(start, delCount) {
-        var copy = this.slice();
-        var args = [start, delCount];
-        for (var i = 2; i < arguments.length; i++) args.push(arguments[i]);
-        copy.splice.apply(copy, args);
-        return copy;
-      }
-    });
-  }
-  if (!Array.prototype.with) {
-    Object.defineProperty(Array.prototype, 'with', {
-      configurable: true, writable: true,
-      value: function(idx, val) {
-        var copy = this.slice();
-        var i = idx < 0 ? copy.length + idx : idx;
-        if (i < 0 || i >= copy.length) throw new RangeError('Invalid index');
-        copy[i] = val;
-        return copy;
-      }
-    });
-  }
-  if (!Object.groupBy) {
-    Object.groupBy = function(items, cb) {
-      var res = Object.create(null);
-      var i = 0;
-      for (var item of items) {
-        var k = cb(item, i++);
-        if (!res[k]) res[k] = [];
-        res[k].push(item);
-      }
-      return res;
-    };
-  }
-  if (typeof Map !== 'undefined' && !Map.groupBy) {
-    Map.groupBy = function(items, cb) {
-      var res = new Map();
-      var i = 0;
-      for (var item of items) {
-        var k = cb(item, i++);
-        var arr = res.get(k);
-        if (!arr) { arr = []; res.set(k, arr); }
-        arr.push(item);
-      }
-      return res;
-    };
-  }
-  if (typeof URL !== 'undefined' && !URL.canParse) {
-    URL.canParse = function(u, base) {
-      try { new URL(u, base); return true; } catch(e) { return false; }
-    };
-  }
-  if (typeof Set !== 'undefined') {
-    if (!Set.prototype.union) {
-      Set.prototype.union = function(other) {
-        var s = new Set(this);
-        for (var v of other) s.add(v);
-        return s;
-      };
-    }
-    if (!Set.prototype.intersection) {
-      Set.prototype.intersection = function(other) {
-        var s = new Set();
-        for (var v of this) if (other.has(v)) s.add(v);
-        return s;
-      };
-    }
-    if (!Set.prototype.difference) {
-      Set.prototype.difference = function(other) {
-        var s = new Set();
-        for (var v of this) if (!other.has(v)) s.add(v);
-        return s;
-      };
-    }
-  }
-  if (!String.prototype.isWellFormed) {
-    String.prototype.isWellFormed = function() { return true; };
-  }
-  if (!String.prototype.toWellFormed) {
-    String.prototype.toWellFormed = function() { return String(this); };
-  }
-  // Safe RegExp fallback for dynamic new RegExp() calls using ES2018 lookbehind on WebKit 2.38
-  try {
-    new RegExp('(?<=a)b');
-  } catch (e) {
-    var OrigRegExp = window.RegExp;
-    function BananaRegExp(pattern, flags) {
-      try {
-        return new OrigRegExp(pattern, flags);
-      } catch (err) {
-        if (typeof pattern === 'string') {
-          var safe = pattern.replace(/\(\?<[=!][^)]*\)/g, '');
-          var safeFlags = (typeof flags === 'string') ? flags.replace(/v/g, 'u') : flags;
-          try { return new OrigRegExp(safe, safeFlags); } catch (e2) {}
-        }
-        throw err;
-      }
-    }
-    BananaRegExp.prototype = OrigRegExp.prototype;
-    Object.setPrototypeOf(BananaRegExp, OrigRegExp);
-    window.RegExp = BananaRegExp;
-  }
-})();
-)JS";
-
 // Optional Performance / Lite Mode CSS (great for Discord & 1GB RG DS+)
 constexpr const char* kLiteModeCss = R"CSS(
   *, *::before, *::after {
@@ -346,9 +190,11 @@ constexpr const char* kAvatarGrabJs = R"JS(
 })();
 )JS";
 
-// Optional 4K Image Resolution Limiter (saves massive RAM & bandwidth without breaking layouts)
+// Lightweight 4K Image Resolution Limiter (zero CPU canvas re-encoding! Only lazy-load + srcset/CDN downsizing)
 constexpr const char* kImageOptJs = R"JS(
 (function() {
+  var h = location.hostname || '';
+  if (h.indexOf('cloudflare.com') !== -1 || h.indexOf('challenges.') !== -1) return;
   if (window.__bananaImgOptInstalled) return;
   window.__bananaImgOptInstalled = true;
   var MAX_W = 800;
@@ -377,40 +223,12 @@ constexpr const char* kImageOptJs = R"JS(
     }
   }
 
-  function downscaleLoaded(img) {
-    if (img.__bScaled || !img.complete || img.naturalWidth <= 1024 || img.naturalHeight <= 0) return;
-    img.__bScaled = true;
-    try {
-      var ratio = MAX_W / img.naturalWidth;
-      var tw = MAX_W;
-      var th = Math.max(1, Math.round(img.naturalHeight * ratio));
-      var c = document.createElement('canvas');
-      c.width = tw;
-      c.height = th;
-      var ctx = c.getContext('2d');
-      if (!ctx) return;
-      ctx.drawImage(img, 0, 0, tw, th);
-      var dataUrl = c.toDataURL('image/jpeg', 0.82);
-      if (dataUrl && dataUrl.length > 64) {
-        img.removeAttribute('srcset');
-        img.src = dataUrl;
-      }
-    } catch (e) {
-      // Cross-origin image without CORS: leave untouched so it never breaks!
-    }
-  }
-
   function processImg(img) {
     if (!img || img.tagName !== 'IMG') return;
     if (!img.loading) img.loading = 'lazy';
     img.decoding = 'async';
     trimSrcset(img);
     trimCdnUrl(img);
-    if (img.complete) downscaleLoaded(img);
-    else if (!img.__bLoadHook) {
-      img.__bLoadHook = true;
-      img.addEventListener('load', function() { downscaleLoaded(img); }, { once: true });
-    }
   }
 
   function scanAll() {
@@ -425,13 +243,13 @@ constexpr const char* kImageOptJs = R"JS(
       scanTimer = setTimeout(function() {
         scanTimer = 0;
         scanAll();
-      }, 450);
+      }, 650);
     }).observe(document.documentElement, { childList: true, subtree: true });
   }
 })();
 )JS";
 
-// Always-active fullscreen & aspect-ratio CSS (black backdrop WITHOUT covering YouTube player controls!)
+// Rock-solid Banana Viewport Fullscreen CSS (fills 100vw x 100vh without triggering flaky WPE native fullscreen / GStreamer stalls!)
 constexpr const char* kBaseUxCss = R"CSS(
   html, body, video, #player, .html5-video-player { touch-action: manipulation; }
 
@@ -453,6 +271,8 @@ constexpr const char* kBaseUxCss = R"CSS(
     overflow: hidden !important;
     margin: 0 !important;
     padding: 0 !important;
+    width: 100vw !important;
+    height: 100vh !important;
   }
   html.banana-fs-active ytm-mobile-topbar-renderer,
   html.banana-fs-active .mobile-topbar-header,
@@ -460,13 +280,37 @@ constexpr const char* kBaseUxCss = R"CSS(
   html.banana-fs-active ytm-item-section-renderer,
   html.banana-fs-active ytm-single-column-watch-next-results-renderer,
   html.banana-fs-active #below,
-  html.banana-fs-active #masthead-container {
+  html.banana-fs-active #secondary,
+  html.banana-fs-active #comments,
+  html.banana-fs-active #masthead-container,
+  html.banana-fs-active tp-yt-app-drawer {
     display: none !important;
   }
+  /* Pin YouTube Desktop & Mobile player cleanly to full viewport without recreating the video element */
   html.banana-fs-active #player-container-id,
-  html.banana-fs-active #player,
-  html.banana-fs-active .html5-video-player,
+  html.banana-fs-active #movie_player,
+  html.banana-fs-active .html5-video-player {
+    position: fixed !important;
+    left: 0 !important;
+    top: 0 !important;
+    right: 0 !important;
+    bottom: 0 !important;
+    width: 100vw !important;
+    height: 100vh !important;
+    max-width: 100vw !important;
+    max-height: 100vh !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    background: #000 !important;
+    overflow: hidden !important;
+    z-index: 2147483640 !important;
+  }
   html.banana-fs-active .html5-video-container {
+    position: absolute !important;
+    left: 0 !important;
+    top: 0 !important;
+    width: 100% !important;
+    height: 100% !important;
     background: #000 !important;
     overflow: hidden !important;
   }
@@ -480,6 +324,10 @@ constexpr const char* kBaseUxCss = R"CSS(
   html.banana-fs-active .caption-window {
     z-index: 2147483647 !important;
   }
+  html.banana-fs-active .ytp-chrome-bottom {
+    width: calc(100vw - 24px) !important;
+    left: 12px !important;
+  }
 )CSS";
 
 constexpr const char* kBaseUxJs = R"JS(
@@ -488,6 +336,14 @@ constexpr const char* kBaseUxJs = R"JS(
   window.__bananaUxFixInstalled = true;
   window.__bananaAspectMode = window.__bananaAspectMode || 'fit';
   window.__bananaFsFlag = false;
+
+  function notifyHostFs(on) {
+    try {
+      if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.bananaFs) {
+        window.webkit.messageHandlers.bananaFs.postMessage(on ? '1' : '0');
+      }
+    } catch (e) {}
+  }
 
   function isFsNow() {
     return !!(window.__bananaFsFlag || document.fullscreenElement || document.webkitFullscreenElement);
@@ -503,6 +359,8 @@ constexpr const char* kBaseUxJs = R"JS(
     v.style.removeProperty('object-fit');
     v.style.removeProperty('transform');
     v.style.removeProperty('transform-origin');
+    v.style.removeProperty('z-index');
+    v.style.removeProperty('background');
   }
 
   function applyVideoTransform() {
@@ -524,8 +382,8 @@ constexpr const char* kBaseUxJs = R"JS(
         continue;
       }
       v.__bananaStyled = true;
+      var inYtPlayer = !!(v.closest && v.closest('#player-container-id, #movie_player, .html5-video-player'));
       var va = (v.videoWidth > 0 && v.videoHeight > 0) ? (v.videoWidth / v.videoHeight) : (16 / 9);
-      // Exact fitted rectangle inside WxH preserving video's true aspect ratio
       var bw, bh;
       if (va >= sa) {
         bw = W;
@@ -549,7 +407,11 @@ constexpr const char* kBaseUxJs = R"JS(
         sy = H / bh;
       }
 
-      v.style.setProperty('position', 'absolute', 'important');
+      v.style.setProperty('position', inYtPlayer ? 'absolute' : 'fixed', 'important');
+      if (!inYtPlayer) {
+        v.style.setProperty('z-index', '2147483640', 'important');
+        v.style.setProperty('background', '#000', 'important');
+      }
       v.style.setProperty('left', left.toFixed(1) + 'px', 'important');
       v.style.setProperty('top', top.toFixed(1) + 'px', 'important');
       v.style.setProperty('width', bw.toFixed(1) + 'px', 'important');
@@ -573,25 +435,50 @@ constexpr const char* kBaseUxJs = R"JS(
   window.__bananaSetFs = function(on) {
     window.__bananaFsFlag = !!on;
     applyVideoTransform();
+    notifyHostFs(window.__bananaFsFlag);
     if (on) {
       setTimeout(applyVideoTransform, 150);
       setTimeout(applyVideoTransform, 500);
     }
   };
+  window.__bananaEnterFs = function() {
+    var hasVideo = !!document.querySelector('video');
+    if (!hasVideo) return;
+    window.__bananaSetFs(true);
+  };
   window.__bananaExitFs = function() {
     window.__bananaFsFlag = false;
     try { if (document.fullscreenElement && document.exitFullscreen) document.exitFullscreen(); } catch(e) {}
     try { if (document.webkitFullscreenElement && document.webkitExitFullscreen) document.webkitExitFullscreen(); } catch(e) {}
-    // Also click YouTube's exit-fullscreen button if it uses custom mobile fullscreen
-    var btn = document.querySelector('button.fullscreen-icon, .ytp-fullscreen-button[aria-pressed="true"], button[aria-label*="Sair da tela cheia"], button[aria-label*="Exit full screen"]');
-    if (btn) { try { btn.click(); } catch(e) {} }
     applyVideoTransform();
+    notifyHostFs(false);
+  };
+  window.__bananaToggleFs = function() {
+    if (isFsNow()) window.__bananaExitFs();
+    else window.__bananaEnterFs();
   };
 
+  // Intercept YouTube's fullscreen button so it uses our rock-solid CSS fullscreen instead of flaky WPE native fullscreen!
+  if ((location.hostname || '').indexOf('youtube.com') !== -1) {
+    document.addEventListener('click', function(ev) {
+      var target = ev.target;
+      if (!target || !target.closest) return;
+      var fsBtn = target.closest('.ytp-fullscreen-button, button.fullscreen-icon, button[aria-label*="Tela cheia"], button[aria-label*="Full screen"], button[aria-label*="Sair da tela cheia"], button[aria-label*="Exit full screen"]');
+      if (fsBtn) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        ev.stopImmediatePropagation();
+        window.__bananaToggleFs();
+      }
+    }, true);
+  }
+
   function onFsChange() {
-    window.__bananaFsFlag = !!(document.fullscreenElement || document.webkitFullscreenElement);
+    var nativeFs = !!(document.fullscreenElement || document.webkitFullscreenElement);
+    if (nativeFs) window.__bananaFsFlag = true;
+    else if (!document.documentElement.classList.contains('banana-fs-active')) window.__bananaFsFlag = false;
     applyVideoTransform();
-    setTimeout(applyVideoTransform, 200);
+    notifyHostFs(isFsNow());
   }
   document.addEventListener('fullscreenchange', onFsChange, true);
   document.addEventListener('webkitfullscreenchange', onFsChange, true);
@@ -600,7 +487,7 @@ constexpr const char* kBaseUxJs = R"JS(
   document.addEventListener('playing', applyVideoTransform, true);
   setInterval(function() {
     if (isFsNow()) applyVideoTransform();
-  }, 500);
+  }, 800);
 })();
 )JS";
 
@@ -623,21 +510,15 @@ std::string BuildYouTubeQualityJs(int maxHeight) {
     localStorage.setItem('yt-player-av1-pref', JSON.stringify({data: '0', expiration: exp, creation: now}));
   } catch (e) {}
 
-  // Force lightweight H.264 (avc1) @ <=30fps by rejecting heavy VP9/AV1/60fps in MSE
+  // Only reject AV1 in MSE (software AV1 stalls Cortex-A55); never reject H.264/VP9 resolutions here so MSE never deadlocks!
   function wrapMse(Ctor) {
     if (!Ctor || !Ctor.isTypeSupported) return;
     var orig = Ctor.isTypeSupported.bind(Ctor);
     Ctor.isTypeSupported = function(mime) {
       if (typeof mime === 'string') {
         var m = mime.toLowerCase();
-        if (m.indexOf('video/') !== -1) {
-          if (m.indexOf('vp9') !== -1 || m.indexOf('vp09') !== -1 || m.indexOf('av01') !== -1 || m.indexOf('av1') !== -1) {
-            return false;
-          }
-          var fpsMatch = m.match(/framerate\s*=\s*([0-9.]+)/);
-          if (fpsMatch && parseFloat(fpsMatch[1]) > MAX_FPS) return false;
-          var hMatch = m.match(/height\s*=\s*([0-9]+)/);
-          if (hMatch && parseInt(hMatch[1], 10) > MAX_H) return false;
+        if (m.indexOf('video/') !== -1 && (m.indexOf('av01') !== -1 || m.indexOf('av1') !== -1)) {
+          return false;
         }
       }
       return orig(mime);
@@ -646,32 +527,45 @@ std::string BuildYouTubeQualityJs(int maxHeight) {
   if (window.MediaSource) wrapMse(window.MediaSource);
   if (window.ManagedMediaSource) wrapMse(window.ManagedMediaSource);
 
+  // Soft hint via MediaCapabilities: mark >MAX_H / >30fps / VP9 / AV1 as not smooth/powerEfficient so ABR picks 480p/360p H.264 cleanly!
   if (navigator.mediaCapabilities && navigator.mediaCapabilities.decodingInfo) {
     var origDecode = navigator.mediaCapabilities.decodingInfo.bind(navigator.mediaCapabilities);
     navigator.mediaCapabilities.decodingInfo = function(cfg) {
       if (cfg && cfg.video) {
         var ct = (cfg.video.contentType || '').toLowerCase();
+        var isAv1 = (ct.indexOf('av01') !== -1 || ct.indexOf('av1') !== -1);
+        if (isAv1) {
+          return Promise.resolve({supported: false, smooth: false, powerEfficient: false});
+        }
         var tooTall = (cfg.video.height && cfg.video.height > MAX_H);
         var tooFast = (cfg.video.framerate && cfg.video.framerate > MAX_FPS);
-        var heavyCodec = (ct.indexOf('vp9') !== -1 || ct.indexOf('vp09') !== -1 || ct.indexOf('av01') !== -1 || ct.indexOf('av1') !== -1);
-        if (tooTall || tooFast || heavyCodec) {
-          return Promise.resolve({supported: false, smooth: false, powerEfficient: false});
+        var isVp9 = (ct.indexOf('vp9') !== -1 || ct.indexOf('vp09') !== -1);
+        if (tooTall || tooFast || isVp9) {
+          return origDecode(cfg).then(function(info) {
+            return {supported: !!(info && info.supported), smooth: false, powerEfficient: false};
+          }).catch(function() {
+            return {supported: true, smooth: false, powerEfficient: false};
+          });
         }
       }
       return origDecode(cfg);
     };
   }
 
-  // Also gently nudge YouTube's internal player API if exposed
+  // Gently apply preferred quality range ONCE per video ID (avoids mid-playback stalls)
+  var lastVid = '';
   setInterval(function() {
     var p = document.getElementById('movie_player');
-    if (p && p.setPlaybackQualityRange && p.getPlaybackQuality) {
-      var cur = p.getPlaybackQuality();
-      if (cur === 'hd720' || cur === 'hd1080' || cur === 'hd1440' || cur === 'hd2160' || (MAX_H <= 360 && cur === 'large')) {
-        try { p.setPlaybackQualityRange('%s', '%s'); } catch(e) {}
+    if (!p || !p.setPlaybackQualityRange || !p.getVideoData) return;
+    try {
+      var vd = p.getVideoData();
+      var vid = (vd && vd.video_id) ? vd.video_id : '';
+      if (vid && vid !== lastVid) {
+        lastVid = vid;
+        p.setPlaybackQualityRange('%s', '%s');
       }
-    }
-  }, 2000);
+    } catch (e) {}
+  }, 2500);
 })();
 )JS", maxHeight, ytQualStr, ytQualStr);
     return buf;
@@ -1006,6 +900,104 @@ void SetBottomBacklightPower(bool on) {
     // On RG DS DTB: backlight0 is bottom screen (DSI-1), backlight1 is top screen (DSI-2)
     std::ofstream f("/sys/class/backlight/backlight0/bl_power");
     if (f) f << (on ? "0\n" : "4\n");
+}
+
+// Temporary CPU boost during active page loads (restores original governor automatically on settle or after 12s cap!)
+struct CpuBoostController {
+    std::string govPath;
+    std::string savedGov;
+    bool active = false;
+    bool wasLoading = false;
+    uint32_t loadStartedMs = 0;
+    uint32_t boostUntilMs = 0;
+
+    void init() {
+        static const char* kPaths[] = {
+            "/sys/devices/system/cpu/cpufreq/policy0/scaling_governor",
+            "/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor"
+        };
+        for (const char* p : kPaths) {
+            std::ifstream in(p);
+            std::string g;
+            if (in >> g && !g.empty()) {
+                govPath = p;
+                savedGov = g;
+                std::fprintf(stderr, "[cpu] Detected cpufreq governor '%s' at %s\n", savedGov.c_str(), govPath.c_str());
+                return;
+            }
+        }
+    }
+
+    void writeGov(const std::string& gov) {
+        if (govPath.empty() || gov.empty()) return;
+        std::ofstream out(govPath);
+        if (out) out << gov << "\n";
+    }
+
+    void update(bool isLoading, uint32_t nowMs) {
+        if (govPath.empty() || savedGov == "performance") return;
+        if (isLoading && !wasLoading) {
+            loadStartedMs = nowMs;
+        }
+        wasLoading = isLoading;
+
+        if (isLoading) {
+            // Boost during page load, capped at 12 seconds max per load so a slow/stalled request never drains battery
+            if (nowMs - loadStartedMs < 12000) {
+                boostUntilMs = nowMs + 1500; // 1.5s tail for post-load JS hydration
+                if (!active) {
+                    writeGov("performance");
+                    active = true;
+                }
+            } else if (active) {
+                writeGov(savedGov);
+                active = false;
+            }
+        } else if (active && nowMs >= boostUntilMs) {
+            writeGov(savedGov);
+            active = false;
+        }
+    }
+
+    void restore() {
+        if (active) {
+            writeGov(savedGov);
+            active = false;
+        }
+    }
+};
+
+void TrimWebCacheIfNeeded(const std::string& cacheDir, uint64_t maxBytes, uint64_t targetBytes) {
+    std::error_code ec;
+    if (!fs::exists(cacheDir, ec)) return;
+    struct CacheFile {
+        fs::path path;
+        uint64_t size;
+        fs::file_time_type mtime;
+    };
+    std::vector<CacheFile> files;
+    uint64_t total = 0;
+    for (const auto& entry : fs::recursive_directory_iterator(cacheDir, fs::directory_options::skip_permission_denied, ec)) {
+        if (!entry.is_regular_file(ec)) continue;
+        uint64_t sz = entry.file_size(ec);
+        auto mt = entry.last_write_time(ec);
+        total += sz;
+        files.push_back({entry.path(), sz, mt});
+    }
+    if (total <= maxBytes) return;
+    std::sort(files.begin(), files.end(), [](const CacheFile& a, const CacheFile& b) {
+        return a.mtime < b.mtime;
+    });
+    size_t removed = 0;
+    for (const auto& f : files) {
+        if (total <= targetBytes) break;
+        if (fs::remove(f.path, ec)) {
+            total -= f.size;
+            removed++;
+        }
+    }
+    std::fprintf(stderr, "[cache] Trimmed %zu old webcache files (now %.1f MB)\n",
+                 removed, static_cast<double>(total) / (1024.0 * 1024.0));
 }
 
 struct BatteryStatus {
@@ -1453,7 +1445,10 @@ struct WebTab {
     uint32_t lastActiveMs = 0;
     bool showStartPage = false;
     bool startPageLoading = false;
+    uint32_t startPageNavStartMs = 0;
     uint32_t startPageFinishAtMs = 0;
+    int crashCount = 0;
+    uint32_t lastCrashMs = 0;
 
     struct wpe_view_backend_exportable_fdo* exportable = nullptr;
     struct wpe_view_backend* wpeBackend = nullptr;
@@ -1565,7 +1560,6 @@ struct AppState {
     WebKitUserContentManager* contentManager = nullptr;
     WebKitUserContentFilterStore* filterStore = nullptr;
     WebKitUserContentFilter* adBlockFilter = nullptr;
-    WebKitUserScript* polyfillScript = nullptr;
     WebKitUserStyleSheet* baseUxStyle = nullptr;
     WebKitUserScript* baseUxScript = nullptr;
     WebKitUserStyleSheet* liteModeStyle = nullptr;
@@ -1576,6 +1570,8 @@ struct AppState {
     WebKitUserStyleSheet* adBlockStyle = nullptr;
     WebKitUserScript* adBlockScript = nullptr;
     SoupSession* soupSession = nullptr;
+    CpuBoostController cpuBoost;
+    bool themeDirty = false;
 
     std::vector<WebTab*> tabs;
     int activeTabIdx = 0;
@@ -1772,9 +1768,7 @@ struct AppState {
         if (tabs.empty() || !currentTab()->webView) return;
         WebTab* t = currentTab();
         EvalJs(t->webView, "if(window.__bananaExitFs)window.__bananaExitFs();else{try{document.exitFullscreen();}catch(e){}try{document.webkitExitFullscreen();}catch(e){}}");
-        dispatchKeySym(0xff1b, 0);
         isFullscreen = false;
-        webkit_web_view_set_zoom_level(t->webView, t->zoomPct / 100.0);
     }
 
     void toggleFullscreenNow() {
@@ -1783,14 +1777,11 @@ struct AppState {
             exitFullscreenNow();
             return;
         }
+        isFullscreen = true;
         EvalJs(currentTab()->webView,
-            "(()=>{if(document.fullscreenElement||document.webkitFullscreenElement){"
-            "if(window.__bananaExitFs)window.__bananaExitFs();return;}"
-            "var btn=document.querySelector('button.fullscreen-icon, .ytp-fullscreen-button');"
-            "if(btn){btn.click();return;}"
-            "var el=document.querySelector('#player-container-id, #player, .html5-video-player, video');"
-            "if(el&&el.requestFullscreen)el.requestFullscreen();"
-            "else if(el&&el.webkitRequestFullscreen)el.webkitRequestFullscreen();})();"
+            "if(window.__bananaToggleFs){window.__bananaToggleFs();}"
+            "else{var el=document.querySelector('#player-container-id,#movie_player,.html5-video-player,video');"
+            "if(el&&el.requestFullscreen)el.requestFullscreen();}"
         );
     }
 
@@ -1822,7 +1813,7 @@ struct AppState {
         webkit_settings_set_enable_fullscreen(ws, TRUE);
         webkit_settings_set_enable_smooth_scrolling(ws, FALSE);
         webkit_settings_set_enable_write_console_messages_to_stdout(ws, TRUE);
-        webkit_web_view_set_zoom_level(t->webView, isFullscreen ? 1.0 : (t->zoomPct / 100.0));
+        webkit_web_view_set_zoom_level(t->webView, t->zoomPct / 100.0);
         applyVideoAspectToView(t->webView);
     }
 
@@ -1832,8 +1823,7 @@ struct AppState {
         webkit_user_content_manager_remove_all_style_sheets(contentManager);
         webkit_user_content_manager_remove_all_scripts(contentManager);
 
-        // Always keep ES2023/2024 polyfills + Fullscreen/Aspect UX helpers + Google Avatar sync
-        if (polyfillScript) webkit_user_content_manager_add_script(contentManager, polyfillScript);
+        // Always keep Fullscreen/Aspect UX helpers + Google Avatar sync (restricted by allow_list!)
         if (baseUxStyle) webkit_user_content_manager_add_style_sheet(contentManager, baseUxStyle);
         if (baseUxScript) webkit_user_content_manager_add_script(contentManager, baseUxScript);
         if (avatarScript) webkit_user_content_manager_add_script(contentManager, avatarScript);
@@ -2185,8 +2175,9 @@ struct AppState {
         t->loadProgress = 0.08;
         t->framesReceived = 0;
         t->startPageFinishAtMs = 0;
+        t->startPageNavStartMs = SDL_GetTicks();
         if (t->showStartPage) {
-            // Keep showing Start Page with animated progress bar until the target page finishes loading!
+            // Keep showing Start Page with animated progress bar until the target page finishes loading (or paints)!
             t->startPageLoading = true;
         }
         scrollVelX = 0.0f;
@@ -2237,7 +2228,7 @@ struct AppState {
         g_signal_connect(t->webView, "enter-fullscreen", G_CALLBACK(+[](WebKitWebView* view, gpointer ud) -> gboolean {
             auto* a = static_cast<AppState*>(ud);
             a->isFullscreen = true;
-            webkit_web_view_set_zoom_level(view, 1.0);
+            // Do NOT call webkit_web_view_set_zoom_level() here: mid-transition zoom resize aborts fullscreen on YouTube!
             EvalJs(view, "if(window.__bananaSetFs)window.__bananaSetFs(true);else document.documentElement.classList.add('banana-fs-active');");
             a->applyVideoAspectToView(view);
             return FALSE;
@@ -2246,12 +2237,6 @@ struct AppState {
             auto* a = static_cast<AppState*>(ud);
             a->isFullscreen = false;
             EvalJs(view, "if(window.__bananaSetFs)window.__bananaSetFs(false);else document.documentElement.classList.remove('banana-fs-active');");
-            for (WebTab* wt : a->tabs) {
-                if (wt->webView == view) {
-                    webkit_web_view_set_zoom_level(view, wt->zoomPct / 100.0);
-                    break;
-                }
-            }
             return FALSE;
         }), this);
 
@@ -2691,8 +2676,24 @@ static void OnLoadFailed(WebKitWebView* view, WebKitLoadEvent, gchar* failingUri
                  error ? error->message : "(unknown)");
 }
 
-static void OnWebProcessTerminated(WebKitWebView* view, WebKitWebProcessTerminationReason reason, gpointer) {
-    std::fprintf(stderr, "[wpe] WebProcess terminated! reason=%d — reloading cleanly.\n", static_cast<int>(reason));
+static void OnWebProcessTerminated(WebKitWebView* view, WebKitWebProcessTerminationReason reason, gpointer userData) {
+    auto* app = static_cast<AppState*>(userData);
+    WebTab* t = app ? FindTabByView(app, view) : nullptr;
+    uint32_t now = SDL_GetTicks();
+    std::fprintf(stderr, "[wpe] WebProcess terminated! reason=%d\n", static_cast<int>(reason));
+    if (t) {
+        if (now - t->lastCrashMs > 20000) t->crashCount = 0;
+        t->lastCrashMs = now;
+        t->crashCount++;
+        if (t->crashCount > 2) {
+            t->loading = false;
+            t->startPageLoading = false;
+            t->showStartPage = false;
+            app->showTopToast((app->lang == Lang::PtBr) ? "Página fechou — toque em ↻" : "Page crashed — tap ↻", 2600);
+            std::fprintf(stderr, "[wpe] Crash-loop guard triggered (%d crashes in 20s) — stopped auto-reload.\n", t->crashCount);
+            return;
+        }
+    }
     webkit_web_view_reload(view);
 }
 
@@ -3858,6 +3859,27 @@ void DrawSettings(AppState& app) {
         return DrawGlassButton(app, label, ImVec2(w, btnH), selected ? BtnStyle::Primary : BtnStyle::Secondary);
     };
 
+    auto toggleCard = [&](const char* childId, const char* swId, const char* title, const char* desc, bool* val) -> bool {
+        bool changed = false;
+        ImGui::PushStyleColor(ImGuiCol_ChildBg, cardBg);
+        ImGui::BeginChild(childId, ImVec2(availW, Sx(82.0f)), true, ImGuiWindowFlags_NoScrollbar);
+        float innerW = ImGui::GetContentRegionAvail().x;
+        float startY = ImGui::GetCursorPosY();
+        float wrapEnd = ImGui::GetCursorPosX() + std::max(Sx(120.0f), innerW - Sx(58.0f));
+        ImGui::PushTextWrapPos(wrapEnd);
+        ImGui::TextUnformatted(title);
+        ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+        ImGui::TextWrapped("%s", desc);
+        ImGui::PopStyleColor();
+        ImGui::PopTextWrapPos();
+
+        ImGui::SetCursorPos(ImVec2(ImGui::GetStyle().WindowPadding.x + innerW - Sx(46.0f), startY + Sx(18.0f)));
+        changed = DrawZenToggle(swId, val, acc.color, dark);
+        ImGui::EndChild();
+        ImGui::PopStyleColor();
+        return changed;
+    };
+
     if (app.settingsSec == SettingsSection::General) {
         sectionHeading(str.secGeneral);
 
@@ -3947,19 +3969,19 @@ void DrawSettings(AppState& app) {
         float thirdW = (ImGui::GetContentRegionAvail().x - Sx(12.0f)) / 3.0f;
         if (optBtn(str.themeZenDark, app.theme == ThemeMode::ZenDark, thirdW)) {
             app.theme = ThemeMode::ZenDark;
-            ApplyBananaTheme(app.theme, app.accentIdx);
+            app.themeDirty = true; // Applied outside PushStyleColor so PopStyleColor never restores old dark ChildBg!
             app.saveSettings();
         }
         ImGui::SameLine(0.0f, Sx(6.0f));
         if (optBtn(str.themePureBlack, app.theme == ThemeMode::PureBlack, thirdW)) {
             app.theme = ThemeMode::PureBlack;
-            ApplyBananaTheme(app.theme, app.accentIdx);
+            app.themeDirty = true;
             app.saveSettings();
         }
         ImGui::SameLine(0.0f, Sx(6.0f));
         if (optBtn(str.themeLight, app.theme == ThemeMode::ZenLight, thirdW)) {
             app.theme = ThemeMode::ZenLight;
-            ApplyBananaTheme(app.theme, app.accentIdx);
+            app.themeDirty = true;
             app.saveSettings();
         }
         ImGui::EndChild();
@@ -3968,19 +3990,9 @@ void DrawSettings(AppState& app) {
         ImGui::Dummy(ImVec2(0.0f, Sx(6.0f)));
 
         // Card: Liquid Glass vs Flat Buttons Toggle!
-        ImGui::PushStyleColor(ImGuiCol_ChildBg, cardBg);
-        ImGui::BeginChild("CardGlass", ImVec2(availW, Sx(72.0f)), true, ImGuiWindowFlags_NoScrollbar);
-        ImGui::BeginGroup();
-        ImGui::Text("%s", str.glassTitle);
-        ImGui::TextDisabled("%s", str.glassDesc);
-        ImGui::EndGroup();
-        ImGui::SameLine(ImGui::GetContentRegionAvail().x + ImGui::GetCursorPosX() - Sx(46.0f));
-        ImGui::SetCursorPosY(ImGui::GetCursorPosY() + Sx(12.0f));
-        if (DrawZenToggle("##glass_sw", &app.glassButtons, acc.color, dark)) {
+        if (toggleCard("CardGlass", "##glass_sw", str.glassTitle, str.glassDesc, &app.glassButtons)) {
             app.saveSettings();
         }
-        ImGui::EndChild();
-        ImGui::PopStyleColor();
 
         ImGui::Dummy(ImVec2(0.0f, Sx(6.0f)));
 
@@ -4003,7 +4015,7 @@ void DrawSettings(AppState& app) {
             const char* nm = (app.lang == Lang::PtBr) ? kAccents[i].namePt : kAccents[i].nameEn;
             if (ImGui::Button(nm, ImVec2(swW, btnH))) {
                 app.accentIdx = i;
-                ApplyBananaTheme(app.theme, app.accentIdx);
+                app.themeDirty = true;
                 app.saveSettings();
             }
             if (isSelected) {
@@ -4019,19 +4031,9 @@ void DrawSettings(AppState& app) {
         sectionHeading(str.secBrowsing);
 
         // Card: Custom New Tab Start Page toggle
-        ImGui::PushStyleColor(ImGuiCol_ChildBg, cardBg);
-        ImGui::BeginChild("CardStartPage", ImVec2(availW, Sx(72.0f)), true, ImGuiWindowFlags_NoScrollbar);
-        ImGui::BeginGroup();
-        ImGui::Text("%s", str.startPageTitle);
-        ImGui::TextDisabled("%s", str.startPageDesc);
-        ImGui::EndGroup();
-        ImGui::SameLine(ImGui::GetContentRegionAvail().x + ImGui::GetCursorPosX() - Sx(46.0f));
-        ImGui::SetCursorPosY(ImGui::GetCursorPosY() + Sx(12.0f));
-        if (DrawZenToggle("##startpage_sw", &app.useStartPage, acc.color, dark)) {
+        if (toggleCard("CardStartPage", "##startpage_sw", str.startPageTitle, str.startPageDesc, &app.useStartPage)) {
             app.saveSettings();
         }
-        ImGui::EndChild();
-        ImGui::PopStyleColor();
 
         ImGui::Dummy(ImVec2(0.0f, Sx(6.0f)));
 
@@ -4088,40 +4090,24 @@ void DrawSettings(AppState& app) {
         ImGui::Dummy(ImVec2(0.0f, Sx(6.0f)));
 
         // Card: Performance / Lite Mode (disables heavy CSS blur/shadows/animations)
-        ImGui::PushStyleColor(ImGuiCol_ChildBg, cardBg);
-        ImGui::BeginChild("CardLiteMode", ImVec2(availW, Sx(72.0f)), true, ImGuiWindowFlags_NoScrollbar);
-        ImGui::BeginGroup();
-        ImGui::Text("%s", str.liteModeTitle);
-        ImGui::TextDisabled("%s", str.liteModeDesc);
-        ImGui::EndGroup();
-        ImGui::SameLine(ImGui::GetContentRegionAvail().x + ImGui::GetCursorPosX() - Sx(46.0f));
-        ImGui::SetCursorPosY(ImGui::GetCursorPosY() + Sx(12.0f));
-        if (DrawZenToggle("##litemode_sw", &app.liteMode, acc.color, dark)) {
+        if (toggleCard("CardLiteMode", "##litemode_sw", str.liteModeTitle, str.liteModeDesc, &app.liteMode)) {
             app.applyAdBlockState();
             app.saveSettings();
-            if (!app.tabs.empty() && app.currentTab()->webView) webkit_web_view_reload(app.currentTab()->webView);
+            if (!app.tabs.empty() && app.currentTab()->webView && !app.currentTab()->url.empty()) {
+                webkit_web_view_reload(app.currentTab()->webView);
+            }
         }
-        ImGui::EndChild();
-        ImGui::PopStyleColor();
 
         ImGui::Dummy(ImVec2(0.0f, Sx(6.0f)));
 
         // Card: 4K Image Resolution Limiter (<= 800px)
-        ImGui::PushStyleColor(ImGuiCol_ChildBg, cardBg);
-        ImGui::BeginChild("CardImgOpt", ImVec2(availW, Sx(72.0f)), true, ImGuiWindowFlags_NoScrollbar);
-        ImGui::BeginGroup();
-        ImGui::Text("%s", str.imgOptTitle);
-        ImGui::TextDisabled("%s", str.imgOptDesc);
-        ImGui::EndGroup();
-        ImGui::SameLine(ImGui::GetContentRegionAvail().x + ImGui::GetCursorPosX() - Sx(46.0f));
-        ImGui::SetCursorPosY(ImGui::GetCursorPosY() + Sx(12.0f));
-        if (DrawZenToggle("##imgopt_sw", &app.limitImages, acc.color, dark)) {
+        if (toggleCard("CardImgOpt", "##imgopt_sw", str.imgOptTitle, str.imgOptDesc, &app.limitImages)) {
             app.applyAdBlockState();
             app.saveSettings();
-            if (!app.tabs.empty() && app.currentTab()->webView) webkit_web_view_reload(app.currentTab()->webView);
+            if (!app.tabs.empty() && app.currentTab()->webView && !app.currentTab()->url.empty()) {
+                webkit_web_view_reload(app.currentTab()->webView);
+            }
         }
-        ImGui::EndChild();
-        ImGui::PopStyleColor();
 
         ImGui::Dummy(ImVec2(0.0f, Sx(6.0f)));
 
@@ -4191,21 +4177,13 @@ void DrawSettings(AppState& app) {
         sectionHeading(str.secPrivacy);
 
         // Card: AdBlock with Zen Toggle Switch
-        ImGui::PushStyleColor(ImGuiCol_ChildBg, cardBg);
-        ImGui::BeginChild("CardAdBlock", ImVec2(availW, Sx(72.0f)), true, ImGuiWindowFlags_NoScrollbar);
-        ImGui::BeginGroup();
-        ImGui::Text("%s", str.adBlockTitle);
-        ImGui::TextDisabled("%s", str.adBlockDesc);
-        ImGui::EndGroup();
-        ImGui::SameLine(ImGui::GetContentRegionAvail().x + ImGui::GetCursorPosX() - Sx(46.0f));
-        ImGui::SetCursorPosY(ImGui::GetCursorPosY() + Sx(12.0f));
-        if (DrawZenToggle("##adblock_sw", &app.adBlockEnabled, acc.color, dark)) {
+        if (toggleCard("CardAdBlock", "##adblock_sw", str.adBlockTitle, str.adBlockDesc, &app.adBlockEnabled)) {
             app.applyAdBlockState();
             app.saveSettings();
-            if (!app.tabs.empty()) webkit_web_view_reload(app.currentTab()->webView);
+            if (!app.tabs.empty() && app.currentTab()->webView && !app.currentTab()->url.empty()) {
+                webkit_web_view_reload(app.currentTab()->webView);
+            }
         }
-        ImGui::EndChild();
-        ImGui::PopStyleColor();
 
         ImGui::Dummy(ImVec2(0.0f, Sx(6.0f)));
 
@@ -4569,9 +4547,13 @@ int main(int argc, char** argv) {
     app.loadSettings();
 
     std::string webDataDir = app.dataDir + "/webdata";
-    std::string webCacheDir = "/tmp/banana-browser-cache/webcache";
+    std::string webCacheDir = app.dataDir + "/webcache";
     fs::create_directories(webDataDir);
     fs::create_directories(webCacheDir);
+    if (!headlessTest) {
+        TrimWebCacheIfNeeded(webCacheDir, 150ULL * 1024 * 1024, 110ULL * 1024 * 1024);
+        app.cpuBoost.init();
+    }
 
     auto initWebContext = [&]() {
         // Adaptive MemoryPressureSettings: protects both 3 GB RG DS and 1 GB RG DS+ from OOM/swap
@@ -4609,12 +4591,16 @@ int main(int argc, char** argv) {
         app.applyWebContextLang();
 
         app.contentManager = webkit_user_content_manager_new();
-        app.polyfillScript = webkit_user_script_new(
-            kPolyfillJs, WEBKIT_USER_CONTENT_INJECT_ALL_FRAMES,
-            WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_START, nullptr, nullptr
-        );
+        static const char* kYtAllowList[] = {
+            "https://*.youtube.com/*", "https://youtube.com/*",
+            "https://*.youtu.be/*", "https://youtu.be/*", nullptr
+        };
+        static const char* kGoogleYtAllowList[] = {
+            "https://*.google.com/*", "https://google.com/*",
+            "https://*.youtube.com/*", "https://youtube.com/*", nullptr
+        };
         app.baseUxStyle = webkit_user_style_sheet_new(
-            kBaseUxCss, WEBKIT_USER_CONTENT_INJECT_ALL_FRAMES,
+            kBaseUxCss, WEBKIT_USER_CONTENT_INJECT_TOP_FRAME,
             WEBKIT_USER_STYLE_LEVEL_USER, nullptr, nullptr
         );
         app.baseUxScript = webkit_user_script_new(
@@ -4626,12 +4612,12 @@ int main(int argc, char** argv) {
             WEBKIT_USER_STYLE_LEVEL_USER, nullptr, nullptr
         );
         app.imageOptScript = webkit_user_script_new(
-            kImageOptJs, WEBKIT_USER_CONTENT_INJECT_ALL_FRAMES,
+            kImageOptJs, WEBKIT_USER_CONTENT_INJECT_TOP_FRAME,
             WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_END, nullptr, nullptr
         );
         app.avatarScript = webkit_user_script_new(
             kAvatarGrabJs, WEBKIT_USER_CONTENT_INJECT_TOP_FRAME,
-            WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_END, nullptr, nullptr
+            WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_END, kGoogleYtAllowList, nullptr
         );
         webkit_user_content_manager_register_script_message_handler(app.contentManager, "bananaAvatar", nullptr);
         g_signal_connect(
@@ -4651,15 +4637,29 @@ int main(int argc, char** argv) {
             }),
             &app
         );
+        webkit_user_content_manager_register_script_message_handler(app.contentManager, "bananaFs", nullptr);
+        g_signal_connect(
+            app.contentManager, "script-message-received::bananaFs",
+            G_CALLBACK(+[](WebKitUserContentManager*, JSCValue* val, gpointer ud) {
+                auto* a = static_cast<AppState*>(ud);
+                if (!val || !jsc_value_is_string(val)) return;
+                gchar* s = jsc_value_to_string(val);
+                if (s) {
+                    a->isFullscreen = (s[0] == '1');
+                    g_free(s);
+                }
+            }),
+            &app
+        );
         std::string ytJs480 = BuildYouTubeQualityJs(480);
         std::string ytJs360 = BuildYouTubeQualityJs(360);
         app.ytQualityScript480 = webkit_user_script_new(
             ytJs480.c_str(), WEBKIT_USER_CONTENT_INJECT_ALL_FRAMES,
-            WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_START, nullptr, nullptr
+            WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_START, kYtAllowList, nullptr
         );
         app.ytQualityScript360 = webkit_user_script_new(
             ytJs360.c_str(), WEBKIT_USER_CONTENT_INJECT_ALL_FRAMES,
-            WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_START, nullptr, nullptr
+            WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_START, kYtAllowList, nullptr
         );
         app.adBlockStyle = webkit_user_style_sheet_new(
             kAdBlockCss, WEBKIT_USER_CONTENT_INJECT_ALL_FRAMES,
@@ -4667,12 +4667,12 @@ int main(int argc, char** argv) {
         );
         app.adBlockScript = webkit_user_script_new(
             kAdBlockJs, WEBKIT_USER_CONTENT_INJECT_TOP_FRAME,
-            WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_END, nullptr, nullptr
+            WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_END, kYtAllowList, nullptr
         );
         app.filterStore = webkit_user_content_filter_store_new((app.dataDir + "/filters").c_str());
         GBytes* ruleBytes = g_bytes_new_static(kAdBlockRulesJson, std::strlen(kAdBlockRulesJson));
         webkit_user_content_filter_store_save(
-            app.filterStore, "banana-adblock-010", ruleBytes, nullptr,
+            app.filterStore, "banana-adblock-011", ruleBytes, nullptr,
             +[](GObject* src, GAsyncResult* res, gpointer ud) {
                 auto* a = static_cast<AppState*>(ud);
                 GError* err = nullptr;
@@ -4859,7 +4859,10 @@ int main(int argc, char** argv) {
     bool r2Held = false;
 
     while (app.running) {
-        for (int gi = 0; gi < 12 && g_main_context_iteration(nullptr, FALSE); ++gi) {}
+        uint32_t glibStart = SDL_GetTicks();
+        for (int gi = 0; gi < 64 && g_main_context_iteration(nullptr, FALSE); ++gi) {
+            if ((gi & 7) == 7 && (SDL_GetTicks() - glibStart >= 4)) break;
+        }
         PollTouchDevices(touchDevs, app);
 
         uint32_t now = SDL_GetTicks();
@@ -4872,8 +4875,9 @@ int main(int argc, char** argv) {
             app.hibernateInactiveTabs();
         }
 
-        // Apply debounced zoom (single reflow after user finishes clicking -/+)
+        // Apply debounced zoom & smart temporary CPU boost while loading
         WebTab* curTab = app.currentTab();
+        app.cpuBoost.update(curTab->loading || curTab->startPageLoading, now);
         if (curTab->zoomDirty && now >= curTab->zoomApplyAtMs) {
             curTab->zoomDirty = false;
             if (!app.isFullscreen && curTab->webView) {
@@ -4881,10 +4885,15 @@ int main(int argc, char** argv) {
             }
         }
 
-        // Smooth background-load handoff: transition from Start Page to WebView once loaded + painted!
-        if (curTab->showStartPage && curTab->startPageLoading && curTab->loadFinished && curTab->startPageFinishAtMs > 0) {
-            if ((curTab->framesReceived > 0 && now >= curTab->startPageFinishAtMs) ||
-                (now >= curTab->startPageFinishAtMs + 650)) {
+        // Smooth background-load handoff: transition from Start Page to WebView once loaded, painted, or after 8s safety cap!
+        if (curTab->showStartPage && curTab->startPageLoading) {
+            bool finishedReady = (curTab->loadFinished && curTab->startPageFinishAtMs > 0 &&
+                                  ((curTab->framesReceived > 0 && now >= curTab->startPageFinishAtMs) ||
+                                   (now >= curTab->startPageFinishAtMs + 650)));
+            bool paintedReady = (curTab->framesReceived >= 2 && curTab->loadProgress >= 0.70 &&
+                                 curTab->startPageNavStartMs > 0 && (now - curTab->startPageNavStartMs >= 2200));
+            bool safetyTimeout = (curTab->startPageNavStartMs > 0 && (now - curTab->startPageNavStartMs >= 8000));
+            if (finishedReady || paintedReady || safetyTimeout) {
                 curTab->showStartPage = false;
                 curTab->startPageLoading = false;
                 curTab->startPageFinishAtMs = 0;
@@ -5027,6 +5036,12 @@ int main(int argc, char** argv) {
 
         app.uploadPendingFavicons();
 
+        // Apply any queued theme/accent change cleanly outside ImGui PushStyleColor scopes!
+        if (app.themeDirty) {
+            ApplyBananaTheme(app.theme, app.accentIdx);
+            app.themeDirty = false;
+        }
+
         int winW = g_totalW, winH = g_panelH;
         SDL_GetWindowSize(window, &winW, &winH);
 
@@ -5053,6 +5068,7 @@ int main(int argc, char** argv) {
         }
     }
 
+    app.cpuBoost.restore();
     if (app.cinemaMode) SetBottomBacklightPower(true);
     app.saveSession();
 
@@ -5086,7 +5102,6 @@ int main(int argc, char** argv) {
     for (DownloadItem* d : app.downloads) delete d;
 
     if (app.adBlockFilter) webkit_user_content_filter_unref(app.adBlockFilter);
-    if (app.polyfillScript) webkit_user_script_unref(app.polyfillScript);
     if (app.baseUxStyle) webkit_user_style_sheet_unref(app.baseUxStyle);
     if (app.baseUxScript) webkit_user_script_unref(app.baseUxScript);
     if (app.liteModeStyle) webkit_user_style_sheet_unref(app.liteModeStyle);

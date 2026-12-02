@@ -2,11 +2,17 @@
 DIR="$(cd "$(dirname "$0")" && pwd)"
 cd "$DIR"
 
-# Keep CPU on dynamic scaling (avoid overheating/battery drain); only help GPU devfreq
+# Keep CPU on dynamic scaling (avoid overheating/battery drain); BananaBrowser boosts CPU briefly only during page loads!
 GPU_DEV="$(ls -d /sys/class/devfreq/*gpu* 2>/dev/null | head -1)"
 SAVED_GPU="$(cat "$GPU_DEV/governor" 2>/dev/null)"
+CPU_GOV_FILE=""
+for p in /sys/devices/system/cpu/cpufreq/policy0/scaling_governor /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor; do
+  [ -w "$p" ] && CPU_GOV_FILE="$p" && break
+done
+SAVED_CPU="$( [ -n "$CPU_GOV_FILE" ] && cat "$CPU_GOV_FILE" 2>/dev/null )"
 restore_power() {
   [ -n "$GPU_DEV" ] && [ -n "$SAVED_GPU" ] && echo "$SAVED_GPU" > "$GPU_DEV/governor" 2>/dev/null
+  [ -n "$CPU_GOV_FILE" ] && [ -n "$SAVED_CPU" ] && echo "$SAVED_CPU" > "$CPU_GOV_FILE" 2>/dev/null
   echo 0 > /sys/class/backlight/backlight0/bl_power 2>/dev/null
 }
 trap restore_power EXIT INT TERM
@@ -54,7 +60,7 @@ export GDK_PIXBUF_MODULE_FILE="$DIR/gdk-pixbuf-loaders/loaders.cache"
 export GST_PLUGIN_SYSTEM_PATH_1_0="$DIR/gstreamer-1.0"
 export GST_PLUGIN_SCANNER="$DIR/gst-plugin-scanner"
 export GST_PLUGIN_SCANNER_1_0="$DIR/gst-plugin-scanner"
-export GST_REGISTRY_1_0="/tmp/banana-gst-registry.bin"
+export GST_REGISTRY_1_0="$DIR/userdata/gst-registry.bin"
 export GST_PLUGIN_FEATURE_RANK="v4l2slh264dec:PRIMARY,v4l2slvp9dec:PRIMARY,v4l2h264dec:PRIMARY,v4l2vp9dec:PRIMARY,avdec_h264:PRIMARY,avdec_av1:NONE,dav1ddec:NONE,aomdec:NONE"
 export ALSOFT_DRIVERS="pulse,null"
 export WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS=1

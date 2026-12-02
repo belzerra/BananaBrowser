@@ -61,6 +61,7 @@ target_include_directories(BananaBrowser PRIVATE
 target_compile_options(BananaBrowser PRIVATE
   ${WPE_WEBKIT_CFLAGS_OTHER}
   ${WPE_FDO_CFLAGS_OTHER}
+  $<$<CONFIG:Release>:-O3 -mtune=cortex-a55>
 )
 
 target_link_libraries(BananaBrowser PRIVATE
