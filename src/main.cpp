@@ -40,7 +40,7 @@ namespace fs = std::filesystem;
 
 namespace {
 
-constexpr const char* kAppVersion = "0.1.2";
+constexpr const char* kAppVersion = "0.1.3";
 
 // Dynamic dual-panel geometry (auto-adapts to RG DS 640x480 and RG DS+ higher 4:3 panels)
 int g_panelW = 640;
@@ -66,7 +66,7 @@ constexpr const char* kDesktopUserAgent =
     "Mozilla/5.0 (X11; Linux aarch64) AppleWebKit/605.1.15 "
     "(KHTML, like Gecko) Version/18.4 Safari/605.1.15";
 
-// Native WebKit Content Blocker JSON rules (NO regex disjunctions like (a|b))
+// Native WebKit Content Blocker JSON rules — Turbo Blocker (NO regex disjunctions like (a|b))
 constexpr const char* kAdBlockRulesJson = R"JSON([
   {"trigger":{"url-filter":".*doubleclick\\.net.*"},"action":{"type":"block"}},
   {"trigger":{"url-filter":".*googlesyndication\\.com.*"},"action":{"type":"block"}},
@@ -75,6 +75,7 @@ constexpr const char* kAdBlockRulesJson = R"JSON([
   {"trigger":{"url-filter":".*pagead2\\.googlesyndication\\.com.*"},"action":{"type":"block"}},
   {"trigger":{"url-filter":".*google-analytics\\.com.*"},"action":{"type":"block"}},
   {"trigger":{"url-filter":".*googletagmanager\\.com.*"},"action":{"type":"block"}},
+  {"trigger":{"url-filter":".*googletagservices\\.com.*"},"action":{"type":"block"}},
   {"trigger":{"url-filter":".*taboola\\.com.*"},"action":{"type":"block"}},
   {"trigger":{"url-filter":".*outbrain\\.com.*"},"action":{"type":"block"}},
   {"trigger":{"url-filter":".*amazon-adsystem\\.com.*"},"action":{"type":"block"}},
@@ -85,17 +86,71 @@ constexpr const char* kAdBlockRulesJson = R"JSON([
   {"trigger":{"url-filter":".*rubiconproject\\.com.*"},"action":{"type":"block"}},
   {"trigger":{"url-filter":".*openx\\.net.*"},"action":{"type":"block"}},
   {"trigger":{"url-filter":".*scorecardresearch\\.com.*"},"action":{"type":"block"}},
+  {"trigger":{"url-filter":".*imrworldwide\\.com.*"},"action":{"type":"block"}},
+  {"trigger":{"url-filter":".*comscore\\.com.*"},"action":{"type":"block"}},
   {"trigger":{"url-filter":".*popads\\.net.*"},"action":{"type":"block"}},
   {"trigger":{"url-filter":".*propellerads\\.com.*"},"action":{"type":"block"}},
+  {"trigger":{"url-filter":".*adsterra\\.com.*"},"action":{"type":"block"}},
+  {"trigger":{"url-filter":".*exoclick\\.com.*"},"action":{"type":"block"}},
+  {"trigger":{"url-filter":".*juicyads\\.com.*"},"action":{"type":"block"}},
+  {"trigger":{"url-filter":".*trafficjunky\\.net.*"},"action":{"type":"block"}},
   {"trigger":{"url-filter":".*mgid\\.com.*"},"action":{"type":"block"}},
   {"trigger":{"url-filter":".*revcontent\\.com.*"},"action":{"type":"block"}},
+  {"trigger":{"url-filter":".*adform\\.net.*"},"action":{"type":"block"}},
+  {"trigger":{"url-filter":".*smartadserver\\.com.*"},"action":{"type":"block"}},
+  {"trigger":{"url-filter":".*teads\\.tv.*"},"action":{"type":"block"}},
+  {"trigger":{"url-filter":".*media\\.net.*"},"action":{"type":"block"}},
+  {"trigger":{"url-filter":".*medianet\\.com.*"},"action":{"type":"block"}},
+  {"trigger":{"url-filter":".*yieldmo\\.com.*"},"action":{"type":"block"}},
+  {"trigger":{"url-filter":".*sharethrough\\.com.*"},"action":{"type":"block"}},
+  {"trigger":{"url-filter":".*triplelift\\.com.*"},"action":{"type":"block"}},
+  {"trigger":{"url-filter":".*3lift\\.com.*"},"action":{"type":"block"}},
+  {"trigger":{"url-filter":".*casalemedia\\.com.*"},"action":{"type":"block"}},
+  {"trigger":{"url-filter":".*indexexchange\\.com.*"},"action":{"type":"block"}},
+  {"trigger":{"url-filter":".*bidswitch\\.net.*"},"action":{"type":"block"}},
+  {"trigger":{"url-filter":".*adsrvr\\.org.*"},"action":{"type":"block"}},
+  {"trigger":{"url-filter":".*moatads\\.com.*"},"action":{"type":"block"}},
+  {"trigger":{"url-filter":".*adsafeprotected\\.com.*"},"action":{"type":"block"}},
+  {"trigger":{"url-filter":".*zedo\\.com.*"},"action":{"type":"block"}},
   {"trigger":{"url-filter":".*sentry\\.io.*"},"action":{"type":"block"}},
+  {"trigger":{"url-filter":".*bugsnag\\.com.*"},"action":{"type":"block"}},
+  {"trigger":{"url-filter":".*rollbar\\.com.*"},"action":{"type":"block"}},
+  {"trigger":{"url-filter":".*logrocket\\.io.*"},"action":{"type":"block"}},
+  {"trigger":{"url-filter":".*logrocket\\.com.*"},"action":{"type":"block"}},
   {"trigger":{"url-filter":".*segment\\.io.*"},"action":{"type":"block"}},
   {"trigger":{"url-filter":".*segment\\.com.*"},"action":{"type":"block"}},
+  {"trigger":{"url-filter":".*amplitude\\.com.*"},"action":{"type":"block"}},
+  {"trigger":{"url-filter":".*mixpanel\\.com.*"},"action":{"type":"block"}},
+  {"trigger":{"url-filter":".*heapanalytics\\.com.*"},"action":{"type":"block"}},
   {"trigger":{"url-filter":".*hotjar\\.com.*"},"action":{"type":"block"}},
+  {"trigger":{"url-filter":".*fullstory\\.com.*"},"action":{"type":"block"}},
+  {"trigger":{"url-filter":".*mouseflow\\.com.*"},"action":{"type":"block"}},
+  {"trigger":{"url-filter":".*luckyorange\\.com.*"},"action":{"type":"block"}},
+  {"trigger":{"url-filter":".*crazyegg\\.com.*"},"action":{"type":"block"}},
   {"trigger":{"url-filter":".*clarity\\.ms.*"},"action":{"type":"block"}},
   {"trigger":{"url-filter":".*newrelic\\.com.*"},"action":{"type":"block"}},
+  {"trigger":{"url-filter":".*nr-data\\.net.*"},"action":{"type":"block"}},
   {"trigger":{"url-filter":".*datadoghq\\.com.*"},"action":{"type":"block"}},
+  {"trigger":{"url-filter":".*appsflyer\\.com.*"},"action":{"type":"block"}},
+  {"trigger":{"url-filter":".*adjust\\.com.*"},"action":{"type":"block"}},
+  {"trigger":{"url-filter":".*braze\\.com.*"},"action":{"type":"block"}},
+  {"trigger":{"url-filter":".*onesignal\\.com.*"},"action":{"type":"block"}},
+  {"trigger":{"url-filter":".*hs-scripts\\.com.*"},"action":{"type":"block"}},
+  {"trigger":{"url-filter":".*hs-analytics\\.net.*"},"action":{"type":"block"}},
+  {"trigger":{"url-filter":".*omtrdc\\.net.*"},"action":{"type":"block"}},
+  {"trigger":{"url-filter":".*demdex\\.net.*"},"action":{"type":"block"}},
+  {"trigger":{"url-filter":".*krxd\\.net.*"},"action":{"type":"block"}},
+  {"trigger":{"url-filter":".*bluekai\\.com.*"},"action":{"type":"block"}},
+  {"trigger":{"url-filter":".*chartbeat\\.com.*"},"action":{"type":"block"}},
+  {"trigger":{"url-filter":".*parsely\\.com.*"},"action":{"type":"block"}},
+  {"trigger":{"url-filter":".*onetrust\\.com.*"},"action":{"type":"block"}},
+  {"trigger":{"url-filter":".*cookielaw\\.org.*"},"action":{"type":"block"}},
+  {"trigger":{"url-filter":".*cookiebot\\.com.*"},"action":{"type":"block"}},
+  {"trigger":{"url-filter":".*quantcast\\.com.*"},"action":{"type":"block"}},
+  {"trigger":{"url-filter":".*quantserve\\.com.*"},"action":{"type":"block"}},
+  {"trigger":{"url-filter":".*didomi\\.io.*"},"action":{"type":"block"}},
+  {"trigger":{"url-filter":".*trustarc\\.com.*"},"action":{"type":"block"}},
+  {"trigger":{"url-filter":".*usercentrics\\.eu.*"},"action":{"type":"block"}},
   {"trigger":{"url-filter":".*connect\\.facebook\\.net/signals.*"},"action":{"type":"block"}},
   {"trigger":{"url-filter":".*ads\\.youtube\\.com.*"},"action":{"type":"block"}},
   {"trigger":{"url-filter":".*youtube\\.com/pagead/.*"},"action":{"type":"block"}},
@@ -113,7 +168,11 @@ constexpr const char* kAdBlockCss = R"CSS(
   .adsbygoogle,
   ins.adsbygoogle,
   [id^="google_ads_iframe"],
-  [class*="sponsored-ad"] {
+  [class*="sponsored-ad"],
+  #onetrust-consent-sdk,
+  #CybotCookiebotDialog,
+  #didomi-host,
+  .qc-cmp2-container {
     display: none !important;
   }
 )CSS";
@@ -353,18 +412,25 @@ constexpr const char* kBaseUxJs = R"JS(
     return !!(window.__bananaFsFlag || document.fullscreenElement || document.webkitFullscreenElement);
   }
 
-  function clearVideoOverrides(v) {
-    v.style.removeProperty('position');
-    v.style.removeProperty('left');
-    v.style.removeProperty('top');
-    v.style.removeProperty('width');
-    v.style.removeProperty('height');
-    v.style.removeProperty('margin');
-    v.style.removeProperty('object-fit');
-    v.style.removeProperty('transform');
-    v.style.removeProperty('transform-origin');
-    v.style.removeProperty('z-index');
-    v.style.removeProperty('background');
+  function restoreVideoOverrides(v) {
+    if (typeof v.__bananaOrigStyle === 'string') {
+      v.setAttribute('style', v.__bananaOrigStyle);
+    } else {
+      v.removeAttribute('style');
+    }
+    delete v.__bananaOrigStyle;
+    // Force immediate hardware DMA-BUF video layer repaint + YouTube player relayout so video NEVER stays black after exiting fullscreen!
+    v.style.opacity = '0.999';
+    requestAnimationFrame(function() {
+      v.style.removeProperty('opacity');
+      try { window.dispatchEvent(new Event('resize')); } catch(e) {}
+    });
+    setTimeout(function() {
+      try { window.dispatchEvent(new Event('resize')); } catch(e) {}
+    }, 90);
+    setTimeout(function() {
+      try { window.dispatchEvent(new Event('resize')); } catch(e) {}
+    }, 240);
   }
 
   function applyVideoTransform() {
@@ -380,12 +446,15 @@ constexpr const char* kBaseUxJs = R"JS(
       var v = videos[i];
       if (!fs) {
         if (v.__bananaStyled) {
-          clearVideoOverrides(v);
           v.__bananaStyled = false;
+          restoreVideoOverrides(v);
         }
         continue;
       }
-      v.__bananaStyled = true;
+      if (!v.__bananaStyled) {
+        v.__bananaOrigStyle = v.hasAttribute('style') ? v.getAttribute('style') : null;
+        v.__bananaStyled = true;
+      }
       var inYtPlayer = !!(v.closest && v.closest('#player-container-id, #movie_player, .html5-video-player'));
       var va = (v.videoWidth > 0 && v.videoHeight > 0) ? (v.videoWidth / v.videoHeight) : (16 / 9);
       var bw, bh;
@@ -981,6 +1050,15 @@ struct CpuBoostController {
         if (out) out << gov << "\n";
     }
 
+    void touchBoost(uint32_t nowMs) {
+        if (govPath.empty() || savedGov == "performance") return;
+        boostUntilMs = std::max(boostUntilMs, nowMs + 2500);
+        if (!active) {
+            writeGov("performance");
+            active = true;
+        }
+    }
+
     void update(bool isLoading, uint32_t nowMs) {
         if (govPath.empty() || savedGov == "performance") return;
         if (isLoading && !wasLoading) {
@@ -1013,39 +1091,6 @@ struct CpuBoostController {
         }
     }
 };
-
-void TrimWebCacheIfNeeded(const std::string& cacheDir, uint64_t maxBytes, uint64_t targetBytes) {
-    std::error_code ec;
-    if (!fs::exists(cacheDir, ec)) return;
-    struct CacheFile {
-        fs::path path;
-        uint64_t size;
-        fs::file_time_type mtime;
-    };
-    std::vector<CacheFile> files;
-    uint64_t total = 0;
-    for (const auto& entry : fs::recursive_directory_iterator(cacheDir, fs::directory_options::skip_permission_denied, ec)) {
-        if (!entry.is_regular_file(ec)) continue;
-        uint64_t sz = entry.file_size(ec);
-        auto mt = entry.last_write_time(ec);
-        total += sz;
-        files.push_back({entry.path(), sz, mt});
-    }
-    if (total <= maxBytes) return;
-    std::sort(files.begin(), files.end(), [](const CacheFile& a, const CacheFile& b) {
-        return a.mtime < b.mtime;
-    });
-    size_t removed = 0;
-    for (const auto& f : files) {
-        if (total <= targetBytes) break;
-        if (fs::remove(f.path, ec)) {
-            total -= f.size;
-            removed++;
-        }
-    }
-    std::fprintf(stderr, "[cache] Trimmed %zu old webcache files (now %.1f MB)\n",
-                 removed, static_cast<double>(total) / (1024.0 * 1024.0));
-}
 
 struct BatteryStatus {
     int percent = -1;
@@ -1869,8 +1914,9 @@ struct AppState {
         webkit_settings_set_enable_fullscreen(ws, TRUE);
         webkit_settings_set_media_playback_requires_user_gesture(ws, FALSE);
         webkit_settings_set_media_playback_allows_inline(ws, TRUE);
+        webkit_settings_set_enable_page_cache(ws, TRUE);
         webkit_settings_set_enable_smooth_scrolling(ws, FALSE);
-        webkit_settings_set_enable_write_console_messages_to_stdout(ws, TRUE);
+        webkit_settings_set_enable_write_console_messages_to_stdout(ws, hasGl ? FALSE : TRUE);
         webkit_web_view_set_zoom_level(t->webView, t->zoomPct / 100.0);
         applyVideoAspectToView(t->webView);
     }
@@ -2450,7 +2496,9 @@ static bool WakeCinemaModeIfActive(AppState& app, bool down, bool prevDown) {
         if (!down) app.cinemaWakeSwallow = false;
         return true;
     }
-    app.lastBottomTouchMs = SDL_GetTicks();
+    uint32_t now = SDL_GetTicks();
+    app.lastBottomTouchMs = now;
+    if (down) app.cpuBoost.touchBoost(now);
     return false;
 }
 
@@ -2458,6 +2506,7 @@ static void DispatchTopTouch(AppState& app, float x, float y, bool down, bool pr
     if (app.tabs.empty()) return;
     WebTab* t = app.currentTab();
     uint32_t ms = SDL_GetTicks();
+    if (down) app.cpuBoost.touchBoost(ms);
 
     // Native Start Page touch hit-testing (bypasses WPE WebView while Start Page is visible)
     if (t->showStartPage) {
@@ -4751,11 +4800,12 @@ void LoadFonts(AppState& app) {
 } // namespace
 
 int main(int argc, char** argv) {
-    std::setvbuf(stdout, nullptr, _IONBF, 0);
-    std::setvbuf(stderr, nullptr, _IONBF, 0);
-    std::fprintf(stderr, "[banana] BananaBrowser %s starting...\n", kAppVersion);
-
     bool headlessTest = (argc > 1 && std::strcmp(argv[1], "--headless-test") == 0);
+    if (headlessTest) {
+        std::setvbuf(stdout, nullptr, _IONBF, 0);
+        std::setvbuf(stderr, nullptr, _IONBF, 0);
+    }
+    std::fprintf(stderr, "[banana] BananaBrowser %s starting...\n", kAppVersion);
 
     wpe_loader_init("libWPEBackend-fdo-1.0.so.1");
 
@@ -4765,12 +4815,14 @@ int main(int argc, char** argv) {
     app.downloadDir = fs::exists("/data") ? "/data/Downloads" : "./userdata/downloads";
     app.loadSettings();
 
+    // Keep webcache in fast RAM (/tmp tmpfs): FAT32/exFAT SD partitions do NOT support POSIX hard links required by WebKit NetworkCache!
     std::string webDataDir = app.dataDir + "/webdata";
-    std::string webCacheDir = app.dataDir + "/webcache";
+    std::string webCacheDir = "/tmp/banana-browser-cache/webcache";
     fs::create_directories(webDataDir);
     fs::create_directories(webCacheDir);
     if (!headlessTest) {
-        TrimWebCacheIfNeeded(webCacheDir, 150ULL * 1024 * 1024, 110ULL * 1024 * 1024);
+        std::error_code ec;
+        fs::remove_all(app.dataDir + "/webcache", ec);
         app.cpuBoost.init();
     }
 
@@ -4891,7 +4943,7 @@ int main(int argc, char** argv) {
         app.filterStore = webkit_user_content_filter_store_new((app.dataDir + "/filters").c_str());
         GBytes* ruleBytes = g_bytes_new_static(kAdBlockRulesJson, std::strlen(kAdBlockRulesJson));
         webkit_user_content_filter_store_save(
-            app.filterStore, "banana-adblock-012", ruleBytes, nullptr,
+            app.filterStore, "banana-adblock-013", ruleBytes, nullptr,
             +[](GObject* src, GAsyncResult* res, gpointer ud) {
                 auto* a = static_cast<AppState*>(ud);
                 GError* err = nullptr;
@@ -5152,6 +5204,10 @@ int main(int argc, char** argv) {
         SDL_Event event;
         while (SDL_PollEvent(&event)) {
             MarkUserActivity(app);
+            if (event.type == SDL_CONTROLLERBUTTONDOWN || event.type == SDL_JOYBUTTONDOWN ||
+                event.type == SDL_JOYHATMOTION || event.type == SDL_KEYDOWN || event.type == SDL_MOUSEBUTTONDOWN) {
+                app.cpuBoost.touchBoost(now);
+            }
             ImGui_ImplSDL2_ProcessEvent(&event);
             if (event.type == SDL_QUIT) {
                 app.running = false;
@@ -5249,12 +5305,19 @@ int main(int argc, char** argv) {
             }
         }
 
-        // Idle battery-saving throttling
-        bool hasWebUpdate = curTab->texDirty || curTab->eglImgDirty || curTab->loading || curTab->startPageLoading || (now < app.topToastUntil);
-        bool isIdle = (!hasWebUpdate && (now - app.lastActivityMs > 600));
-        if (isIdle && (now - lastRenderMs < 120)) {
-            SDL_Delay(16);
-            continue;
+        // Smart frame-rate pacing:
+        // - Full 60fps immediately whenever a new web frame arrives or user touched/interacted recently
+        // - ~22fps (44ms) while loading without touch so WPEWebProcess gets maximum CPU & Mali-G52 GPU bandwidth!
+        // - ~8fps (120ms) when completely idle to save battery
+        bool hasNewWebFrame = curTab->texDirty || curTab->eglImgDirty;
+        bool isActivelyLoading = curTab->loading || curTab->startPageLoading;
+        bool recentTouch = (now - app.lastActivityMs <= 220) || (now < app.topToastUntil);
+        if (!hasNewWebFrame && !recentTouch) {
+            uint32_t minIntervalMs = isActivelyLoading ? 44u : ((now - app.lastActivityMs > 600) ? 120u : 16u);
+            if (minIntervalMs > 16u && (now - lastRenderMs < minIntervalMs)) {
+                SDL_Delay(12);
+                continue;
+            }
         }
         lastRenderMs = now;
 

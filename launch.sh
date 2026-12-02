@@ -14,9 +14,18 @@ restore_power() {
   [ -n "$GPU_DEV" ] && [ -n "$SAVED_GPU" ] && echo "$SAVED_GPU" > "$GPU_DEV/governor" 2>/dev/null
   [ -n "$CPU_GOV_FILE" ] && [ -n "$SAVED_CPU" ] && echo "$SAVED_CPU" > "$CPU_GOV_FILE" 2>/dev/null
   echo 0 > /sys/class/backlight/backlight0/bl_power 2>/dev/null
+  if [ -f /tmp/banana_browser.log ] && [ "$LOG_FILE" = "/tmp/banana_browser.log" ]; then
+    tail -n 400 /tmp/banana_browser.log > "$DIR/banana_browser.log" 2>/dev/null
+  fi
 }
 trap restore_power EXIT INT TERM
 [ -n "$GPU_DEV" ] && echo performance > "$GPU_DEV/governor" 2>/dev/null
+
+if [ "$1" = "--headless-test" ]; then
+  LOG_FILE="$DIR/banana_browser.log"
+else
+  LOG_FILE="/tmp/banana_browser.log"
+fi
 
 {
   echo "=== BACKLIGHT & HW ==="
@@ -36,13 +45,14 @@ trap restore_power EXIT INT TERM
     [ -e "$f" ] || continue
     echo 0 > "$f" 2>/dev/null
   done
-} > "$DIR/banana_browser.log" 2>&1
+} > "$LOG_FILE" 2>&1
 
 export XDG_RUNTIME_DIR="/tmp/banana-browser-runtime"
 export XDG_CACHE_HOME="/tmp/banana-browser-cache"
 export XDG_DATA_HOME="$DIR/userdata"
 export XDG_CONFIG_HOME="$DIR/userdata"
 mkdir -p "$XDG_RUNTIME_DIR" "$XDG_CACHE_HOME" "$XDG_DATA_HOME"
+rm -rf "$DIR/userdata/webcache" 2>/dev/null
 chmod 700 "$XDG_RUNTIME_DIR"
 cp "$DIR/ca-certificates.crt" /tmp/banana-ca.crt 2>/dev/null || true
 
@@ -52,6 +62,8 @@ export GIO_MODULE_DIR="$DIR/gio-modules"
 export GIO_EXTRA_MODULES="$DIR/gio-modules"
 export GSETTINGS_SCHEMA_DIR="$DIR/glib-schemas"
 export GSETTINGS_BACKEND=memory
+export DBUS_SESSION_BUS_ADDRESS="disabled:"
+export NO_AT_BRIDGE=1
 export XDG_DATA_DIRS="$DIR/mime:/usr/share"
 export XKB_CONFIG_ROOT="$DIR/xkb"
 export SSL_CERT_FILE="/tmp/banana-ca.crt"
@@ -64,6 +76,8 @@ export GST_REGISTRY_1_0="$DIR/userdata/gst-registry.bin"
 export GST_PLUGIN_FEATURE_RANK="v4l2slh264dec:PRIMARY,v4l2slvp9dec:PRIMARY,v4l2h264dec:PRIMARY,v4l2vp9dec:PRIMARY,avdec_h264:PRIMARY,avdec_av1:NONE,dav1ddec:NONE,aomdec:NONE"
 export ALSOFT_DRIVERS="pulse,null"
 export WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS=1
+export WEBKIT_SKIA_GPU_PAINTING_THREADS=2
+export WEBKIT_SKIA_CPU_PAINTING_THREADS=2
 export LP_NUM_THREADS=2
 
 export SDL_VIDEODRIVER=offscreen
@@ -74,7 +88,7 @@ chmod +x "$DIR/BananaBrowser" "$DIR/wpe-exec/WPEWebProcess" "$DIR/wpe-exec/WPEWe
 
 if [ "$1" = "--headless-test" ]; then
   export LD_LIBRARY_PATH="$DIR/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-  "$DIR/BananaBrowser" "$@" >> "$DIR/banana_browser.log" 2>&1
+  "$DIR/BananaBrowser" "$@" >> "$LOG_FILE" 2>&1
   exit $?
 fi
 
@@ -85,15 +99,15 @@ LD_LIBRARY_PATH="$DIR/lib-wpe-mesa:$DIR/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
 LIBGL_DRIVERS_PATH="$DIR/dri" \
 GBM_BACKENDS_PATH="$DIR/gbm" \
 __EGL_VENDOR_LIBRARY_DIRS="$DIR/egl_vendor.d" \
-  "$DIR/BananaBrowser" "$@" >> "$DIR/banana_browser.log" 2>&1
+  "$DIR/BananaBrowser" "$@" >> "$LOG_FILE" 2>&1
 RC=$?
 END_S=$(date +%s 2>/dev/null || echo 10)
 
 if [ "$RC" -ne 0 ] && [ $((END_S - START_S)) -lt 6 ]; then
-  echo "[launch] HW Mesa exited early (rc=$RC), falling back to BananaOS native EGL + SHM..." >> "$DIR/banana_browser.log"
+  echo "[launch] HW Mesa exited early (rc=$RC), falling back to BananaOS native EGL + SHM..." >> "$LOG_FILE"
   export LD_LIBRARY_PATH="$DIR/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
   export BANANA_FORCE_SW=1
-  "$DIR/BananaBrowser" "$@" >> "$DIR/banana_browser.log" 2>&1
+  "$DIR/BananaBrowser" "$@" >> "$LOG_FILE" 2>&1
   RC=$?
 fi
 
