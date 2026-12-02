@@ -1,0 +1,4252 @@
+#include <SDL.h>
+#include <SDL_opengles2.h>
+#include <EGL/egl.h>
+#include <EGL/eglext.h>
+#include <GLES2/gl2ext.h>
+
+#include "imgui.h"
+#include "imgui_internal.h"
+#include "imgui_impl_sdl2.h"
+#include "imgui_impl_opengl3.h"
+
+#include <wpe/webkit.h>
+#include <wpe/fdo.h>
+#include <wpe/fdo-egl.h>
+#include <wpe/unstable/fdo-shm.h>
+#include <wayland-server.h>
+#include <libsoup/soup.h>
+#include <gdk-pixbuf/gdk-pixbuf.h>
+
+#include <algorithm>
+#include <cctype>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <ctime>
+#include <filesystem>
+#include <fstream>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+#include <fcntl.h>
+#include <linux/input.h>
+#include <sys/ioctl.h>
+#include <unistd.h>
+
+namespace fs = std::filesystem;
+
+namespace {
+
+constexpr const char* kAppVersion = "0.0.9";
+
+// Dynamic dual-panel geometry (auto-adapts to RG DS 640x480 and RG DS+ higher 4:3 panels)
+int g_panelW = 640;
+int g_panelH = 480;
+int g_totalW = 1280;
+float g_uiScale = 1.0f;
+constexpr int kFavSize = 24;
+
+inline float Sx(float v) { return v * g_uiScale; }
+
+inline void EvalJs(WebKitWebView* view, const char* js) {
+    if (!view || !js) return;
+    webkit_web_view_evaluate_javascript(view, js, -1, nullptr, nullptr, nullptr, nullptr, nullptr);
+}
+
+// Honest WebKit/Safari 18.4 UA matching WPE WebKit 2.48.3 capabilities
+constexpr const char* kMobileUserAgent =
+    "Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/605.1.15 "
+    "(KHTML, like Gecko) Version/18.4 Mobile/15E148 Safari/604.1";
+
+constexpr const char* kDesktopUserAgent =
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_7) AppleWebKit/605.1.15 "
+    "(KHTML, like Gecko) Version/18.4 Safari/605.1.15";
+
+// Native WebKit Content Blocker JSON rules (NO regex disjunctions like (a|b))
+constexpr const char* kAdBlockRulesJson = R"JSON([
+  {"trigger":{"url-filter":".*doubleclick\\.net.*"},"action":{"type":"block"}},
+  {"trigger":{"url-filter":".*googlesyndication\\.com.*"},"action":{"type":"block"}},
+  {"trigger":{"url-filter":".*googleadservices\\.com.*"},"action":{"type":"block"}},
+  {"trigger":{"url-filter":".*adservice\\.google\\..*"},"action":{"type":"block"}},
+  {"trigger":{"url-filter":".*pagead2\\.googlesyndication\\.com.*"},"action":{"type":"block"}},
+  {"trigger":{"url-filter":".*google-analytics\\.com.*"},"action":{"type":"block"}},
+  {"trigger":{"url-filter":".*googletagmanager\\.com.*"},"action":{"type":"block"}},
+  {"trigger":{"url-filter":".*taboola\\.com.*"},"action":{"type":"block"}},
+  {"trigger":{"url-filter":".*outbrain\\.com.*"},"action":{"type":"block"}},
+  {"trigger":{"url-filter":".*amazon-adsystem\\.com.*"},"action":{"type":"block"}},
+  {"trigger":{"url-filter":".*criteo\\.com.*"},"action":{"type":"block"}},
+  {"trigger":{"url-filter":".*criteo\\.net.*"},"action":{"type":"block"}},
+  {"trigger":{"url-filter":".*adnxs\\.com.*"},"action":{"type":"block"}},
+  {"trigger":{"url-filter":".*pubmatic\\.com.*"},"action":{"type":"block"}},
+  {"trigger":{"url-filter":".*rubiconproject\\.com.*"},"action":{"type":"block"}},
+  {"trigger":{"url-filter":".*openx\\.net.*"},"action":{"type":"block"}},
+  {"trigger":{"url-filter":".*scorecardresearch\\.com.*"},"action":{"type":"block"}},
+  {"trigger":{"url-filter":".*popads\\.net.*"},"action":{"type":"block"}},
+  {"trigger":{"url-filter":".*propellerads\\.com.*"},"action":{"type":"block"}},
+  {"trigger":{"url-filter":".*mgid\\.com.*"},"action":{"type":"block"}},
+  {"trigger":{"url-filter":".*revcontent\\.com.*"},"action":{"type":"block"}},
+  {"trigger":{"url-filter":".*sentry\\.io.*"},"action":{"type":"block"}},
+  {"trigger":{"url-filter":".*segment\\.io.*"},"action":{"type":"block"}},
+  {"trigger":{"url-filter":".*segment\\.com.*"},"action":{"type":"block"}},
+  {"trigger":{"url-filter":".*hotjar\\.com.*"},"action":{"type":"block"}},
+  {"trigger":{"url-filter":".*clarity\\.ms.*"},"action":{"type":"block"}},
+  {"trigger":{"url-filter":".*newrelic\\.com.*"},"action":{"type":"block"}},
+  {"trigger":{"url-filter":".*datadoghq\\.com.*"},"action":{"type":"block"}},
+  {"trigger":{"url-filter":".*connect\\.facebook\\.net/signals.*"},"action":{"type":"block"}},
+  {"trigger":{"url-filter":".*ads\\.youtube\\.com.*"},"action":{"type":"block"}},
+  {"trigger":{"url-filter":".*youtube\\.com/pagead/.*"},"action":{"type":"block"}},
+  {"trigger":{"url-filter":".*youtube\\.com/api/stats/ads.*"},"action":{"type":"block"}},
+  {"trigger":{"url-filter":".*youtube\\.com/ptracking.*"},"action":{"type":"block"}},
+  {"trigger":{"url-filter":".*youtube\\.com/get_midroll_.*"},"action":{"type":"block"}}
+])JSON";
+
+constexpr const char* kAdBlockCss = R"CSS(
+  ytm-promoted-sparkles-web-renderer,
+  ytm-promoted-video-renderer,
+  ytm-companion-slot,
+  ytm-ad-slot-renderer,
+  .ad-showing .ytp-ad-overlay-container,
+  .adsbygoogle,
+  ins.adsbygoogle,
+  [id^="google_ads_iframe"],
+  [class*="sponsored-ad"] {
+    display: none !important;
+  }
+)CSS";
+
+constexpr const char* kAdBlockJs = R"JS(
+(function() {
+  if (window.__bananaAdSkipInstalled) return;
+  window.__bananaAdSkipInstalled = true;
+  if (location.hostname.indexOf('youtube.com') !== -1) {
+    setInterval(function() {
+      var skip = document.querySelector('.ytp-ad-skip-button, .ytp-ad-skip-button-modern, .ytp-skip-ad-button');
+      if (skip) { try { skip.click(); } catch(e) {} }
+      var player = document.querySelector('.html5-video-player');
+      if (player && player.classList.contains('ad-showing')) {
+        var v = document.querySelector('video');
+        if (v) {
+          v.muted = true;
+          if (isFinite(v.duration) && v.duration > 0 && v.currentTime < v.duration - 0.2) {
+            v.currentTime = v.duration;
+          }
+        }
+      }
+    }, 450);
+  }
+})();
+)JS";
+
+// Lightweight ES2023/ES2024 polyfills injected at DOCUMENT_START (fixes Telegram Web A, Discord, etc. on WebKit 2.38)
+constexpr const char* kPolyfillJs = R"JS(
+(function() {
+  if (window.__bananaPolyfillsInstalled) return;
+  window.__bananaPolyfillsInstalled = true;
+  if (!Object.hasOwn) {
+    Object.hasOwn = function(o, k) { return Object.prototype.hasOwnProperty.call(o, k); };
+  }
+  if (!Promise.withResolvers) {
+    Promise.withResolvers = function() {
+      var resolve, reject;
+      var promise = new Promise(function(res, rej) { resolve = res; reject = rej; });
+      return { promise: promise, resolve: resolve, reject: reject };
+    };
+  }
+  if (!Array.prototype.findLast) {
+    Object.defineProperty(Array.prototype, 'findLast', {
+      configurable: true, writable: true,
+      value: function(fn, thisArg) {
+        for (var i = this.length - 1; i >= 0; i--) {
+          if (fn.call(thisArg, this[i], i, this)) return this[i];
+        }
+        return undefined;
+      }
+    });
+  }
+  if (!Array.prototype.findLastIndex) {
+    Object.defineProperty(Array.prototype, 'findLastIndex', {
+      configurable: true, writable: true,
+      value: function(fn, thisArg) {
+        for (var i = this.length - 1; i >= 0; i--) {
+          if (fn.call(thisArg, this[i], i, this)) return i;
+        }
+        return -1;
+      }
+    });
+  }
+  if (!Array.prototype.toSorted) {
+    Object.defineProperty(Array.prototype, 'toSorted', {
+      configurable: true, writable: true,
+      value: function(cmp) { return this.slice().sort(cmp); }
+    });
+  }
+  if (!Array.prototype.toReversed) {
+    Object.defineProperty(Array.prototype, 'toReversed', {
+      configurable: true, writable: true,
+      value: function() { return this.slice().reverse(); }
+    });
+  }
+  if (!Array.prototype.toSpliced) {
+    Object.defineProperty(Array.prototype, 'toSpliced', {
+      configurable: true, writable: true,
+      value: function(start, delCount) {
+        var copy = this.slice();
+        var args = [start, delCount];
+        for (var i = 2; i < arguments.length; i++) args.push(arguments[i]);
+        copy.splice.apply(copy, args);
+        return copy;
+      }
+    });
+  }
+  if (!Array.prototype.with) {
+    Object.defineProperty(Array.prototype, 'with', {
+      configurable: true, writable: true,
+      value: function(idx, val) {
+        var copy = this.slice();
+        var i = idx < 0 ? copy.length + idx : idx;
+        if (i < 0 || i >= copy.length) throw new RangeError('Invalid index');
+        copy[i] = val;
+        return copy;
+      }
+    });
+  }
+  if (!Object.groupBy) {
+    Object.groupBy = function(items, cb) {
+      var res = Object.create(null);
+      var i = 0;
+      for (var item of items) {
+        var k = cb(item, i++);
+        if (!res[k]) res[k] = [];
+        res[k].push(item);
+      }
+      return res;
+    };
+  }
+  if (typeof Map !== 'undefined' && !Map.groupBy) {
+    Map.groupBy = function(items, cb) {
+      var res = new Map();
+      var i = 0;
+      for (var item of items) {
+        var k = cb(item, i++);
+        var arr = res.get(k);
+        if (!arr) { arr = []; res.set(k, arr); }
+        arr.push(item);
+      }
+      return res;
+    };
+  }
+  if (typeof URL !== 'undefined' && !URL.canParse) {
+    URL.canParse = function(u, base) {
+      try { new URL(u, base); return true; } catch(e) { return false; }
+    };
+  }
+  if (typeof Set !== 'undefined') {
+    if (!Set.prototype.union) {
+      Set.prototype.union = function(other) {
+        var s = new Set(this);
+        for (var v of other) s.add(v);
+        return s;
+      };
+    }
+    if (!Set.prototype.intersection) {
+      Set.prototype.intersection = function(other) {
+        var s = new Set();
+        for (var v of this) if (other.has(v)) s.add(v);
+        return s;
+      };
+    }
+    if (!Set.prototype.difference) {
+      Set.prototype.difference = function(other) {
+        var s = new Set();
+        for (var v of this) if (!other.has(v)) s.add(v);
+        return s;
+      };
+    }
+  }
+  if (!String.prototype.isWellFormed) {
+    String.prototype.isWellFormed = function() { return true; };
+  }
+  if (!String.prototype.toWellFormed) {
+    String.prototype.toWellFormed = function() { return String(this); };
+  }
+  // Safe RegExp fallback for dynamic new RegExp() calls using ES2018 lookbehind on WebKit 2.38
+  try {
+    new RegExp('(?<=a)b');
+  } catch (e) {
+    var OrigRegExp = window.RegExp;
+    function BananaRegExp(pattern, flags) {
+      try {
+        return new OrigRegExp(pattern, flags);
+      } catch (err) {
+        if (typeof pattern === 'string') {
+          var safe = pattern.replace(/\(\?<[=!][^)]*\)/g, '');
+          var safeFlags = (typeof flags === 'string') ? flags.replace(/v/g, 'u') : flags;
+          try { return new OrigRegExp(safe, safeFlags); } catch (e2) {}
+        }
+        throw err;
+      }
+    }
+    BananaRegExp.prototype = OrigRegExp.prototype;
+    Object.setPrototypeOf(BananaRegExp, OrigRegExp);
+    window.RegExp = BananaRegExp;
+  }
+})();
+)JS";
+
+// Optional Performance / Lite Mode CSS (great for Discord & 1GB RG DS+)
+constexpr const char* kLiteModeCss = R"CSS(
+  *, *::before, *::after {
+    backdrop-filter: none !important;
+    -webkit-backdrop-filter: none !important;
+    animation-duration: 0.001ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.001ms !important;
+    scroll-behavior: auto !important;
+  }
+  div, section, article, aside, nav, header, footer {
+    box-shadow: none !important;
+    text-shadow: none !important;
+  }
+)CSS";
+
+// Optional 4K Image Resolution Limiter (saves massive RAM & bandwidth without breaking layouts)
+constexpr const char* kImageOptJs = R"JS(
+(function() {
+  if (window.__bananaImgOptInstalled) return;
+  window.__bananaImgOptInstalled = true;
+  var MAX_W = 800;
+
+  function trimSrcset(img) {
+    if (!img.srcset || img.__bSrcsetDone) return;
+    img.__bSrcsetDone = true;
+    var parts = img.srcset.split(',').map(function(s) { return s.trim(); }).filter(Boolean);
+    var small = parts.filter(function(p) {
+      var m = p.match(/\s+(\d+)w$/);
+      return !m || parseInt(m[1], 10) <= MAX_W;
+    });
+    if (small.length > 0 && small.length < parts.length) {
+      img.srcset = small.join(', ');
+    }
+  }
+
+  function trimCdnUrl(img) {
+    if (!img.src || img.__bUrlDone) return;
+    img.__bUrlDone = true;
+    var s = img.src;
+    if (s.indexOf('i.ytimg.com/') !== -1 && s.indexOf('maxresdefault') !== -1) {
+      img.src = s.replace('maxresdefault', 'hqdefault');
+    } else if (s.indexOf('media.discordapp.net/') !== -1 && s.indexOf('width=') !== -1) {
+      img.src = s.replace(/width=(\d+)/, function(_, w) { return 'width=' + Math.min(parseInt(w, 10), 640); });
+    }
+  }
+
+  function downscaleLoaded(img) {
+    if (img.__bScaled || !img.complete || img.naturalWidth <= 1024 || img.naturalHeight <= 0) return;
+    img.__bScaled = true;
+    try {
+      var ratio = MAX_W / img.naturalWidth;
+      var tw = MAX_W;
+      var th = Math.max(1, Math.round(img.naturalHeight * ratio));
+      var c = document.createElement('canvas');
+      c.width = tw;
+      c.height = th;
+      var ctx = c.getContext('2d');
+      if (!ctx) return;
+      ctx.drawImage(img, 0, 0, tw, th);
+      var dataUrl = c.toDataURL('image/jpeg', 0.82);
+      if (dataUrl && dataUrl.length > 64) {
+        img.removeAttribute('srcset');
+        img.src = dataUrl;
+      }
+    } catch (e) {
+      // Cross-origin image without CORS: leave untouched so it never breaks!
+    }
+  }
+
+  function processImg(img) {
+    if (!img || img.tagName !== 'IMG') return;
+    if (!img.loading) img.loading = 'lazy';
+    img.decoding = 'async';
+    trimSrcset(img);
+    trimCdnUrl(img);
+    if (img.complete) downscaleLoaded(img);
+    else if (!img.__bLoadHook) {
+      img.__bLoadHook = true;
+      img.addEventListener('load', function() { downscaleLoaded(img); }, { once: true });
+    }
+  }
+
+  function scanAll() {
+    var imgs = document.getElementsByTagName('img');
+    for (var i = 0; i < imgs.length; i++) processImg(imgs[i]);
+  }
+  scanAll();
+  if (typeof MutationObserver !== 'undefined' && document.documentElement) {
+    var scanTimer = 0;
+    new MutationObserver(function() {
+      if (scanTimer) return;
+      scanTimer = setTimeout(function() {
+        scanTimer = 0;
+        scanAll();
+      }, 450);
+    }).observe(document.documentElement, { childList: true, subtree: true });
+  }
+})();
+)JS";
+
+// Always-active fullscreen & aspect-ratio CSS (black backdrop WITHOUT covering YouTube player controls!)
+constexpr const char* kBaseUxCss = R"CSS(
+  html, body, video, #player, .html5-video-player { touch-action: manipulation; }
+
+  :fullscreen, :-webkit-full-screen {
+    background: #000 !important;
+    width: 100vw !important;
+    height: 100vh !important;
+    max-width: 100vw !important;
+    max-height: 100vh !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    overflow: hidden !important;
+  }
+  :fullscreen::backdrop, :-webkit-full-screen::backdrop {
+    background: #000 !important;
+  }
+  html.banana-fs-active, html.banana-fs-active body {
+    background: #000 !important;
+    overflow: hidden !important;
+    margin: 0 !important;
+    padding: 0 !important;
+  }
+  html.banana-fs-active ytm-mobile-topbar-renderer,
+  html.banana-fs-active .mobile-topbar-header,
+  html.banana-fs-active ytm-watch-below-the-player,
+  html.banana-fs-active ytm-item-section-renderer,
+  html.banana-fs-active ytm-single-column-watch-next-results-renderer,
+  html.banana-fs-active #below,
+  html.banana-fs-active #masthead-container {
+    display: none !important;
+  }
+  html.banana-fs-active #player-container-id,
+  html.banana-fs-active #player,
+  html.banana-fs-active .html5-video-player,
+  html.banana-fs-active .html5-video-container {
+    background: #000 !important;
+    overflow: hidden !important;
+  }
+  /* Always keep YouTube mobile & desktop controls + subtitles ABOVE the scaled video! */
+  html.banana-fs-active #player-control-container,
+  html.banana-fs-active #player-control-overlay,
+  html.banana-fs-active .player-controls-content,
+  html.banana-fs-active .ytp-chrome-bottom,
+  html.banana-fs-active .ytp-chrome-top,
+  html.banana-fs-active .ytp-caption-window-container,
+  html.banana-fs-active .caption-window {
+    z-index: 2147483647 !important;
+  }
+)CSS";
+
+constexpr const char* kBaseUxJs = R"JS(
+(function() {
+  if (window.__bananaUxFixInstalled) return;
+  window.__bananaUxFixInstalled = true;
+  window.__bananaAspectMode = window.__bananaAspectMode || 'fit';
+  window.__bananaFsFlag = false;
+
+  function isFsNow() {
+    return !!(window.__bananaFsFlag || document.fullscreenElement || document.webkitFullscreenElement);
+  }
+
+  function clearVideoOverrides(v) {
+    v.style.removeProperty('position');
+    v.style.removeProperty('left');
+    v.style.removeProperty('top');
+    v.style.removeProperty('width');
+    v.style.removeProperty('height');
+    v.style.removeProperty('margin');
+    v.style.removeProperty('object-fit');
+    v.style.removeProperty('transform');
+    v.style.removeProperty('transform-origin');
+  }
+
+  function applyVideoTransform() {
+    var fs = isFsNow();
+    document.documentElement.classList.toggle('banana-fs-active', fs);
+    var videos = document.querySelectorAll('video');
+    var mode = window.__bananaAspectMode || 'fit';
+    var W = window.innerWidth || 640;
+    var H = window.innerHeight || 480;
+    var sa = W / H;
+
+    for (var i = 0; i < videos.length; i++) {
+      var v = videos[i];
+      if (!fs) {
+        if (v.__bananaStyled) {
+          clearVideoOverrides(v);
+          v.__bananaStyled = false;
+        }
+        continue;
+      }
+      v.__bananaStyled = true;
+      var va = (v.videoWidth > 0 && v.videoHeight > 0) ? (v.videoWidth / v.videoHeight) : (16 / 9);
+      // Exact fitted rectangle inside WxH preserving video's true aspect ratio
+      var bw, bh;
+      if (va >= sa) {
+        bw = W;
+        bh = W / va;
+      } else {
+        bh = H;
+        bw = H * va;
+      }
+      var left = (W - bw) * 0.5;
+      var top = (H - bh) * 0.5;
+      var fillRatio = Math.max(W / bw, H / bh);
+      var sx = 1.0, sy = 1.0;
+
+      if (mode === '14-9') {
+        var s = 1.0 + (fillRatio - 1.0) * 0.50;
+        sx = s; sy = s;
+      } else if (mode === 'crop') {
+        sx = fillRatio; sy = fillRatio;
+      } else if (mode === 'stretch') {
+        sx = W / bw;
+        sy = H / bh;
+      }
+
+      v.style.setProperty('position', 'absolute', 'important');
+      v.style.setProperty('left', left.toFixed(1) + 'px', 'important');
+      v.style.setProperty('top', top.toFixed(1) + 'px', 'important');
+      v.style.setProperty('width', bw.toFixed(1) + 'px', 'important');
+      v.style.setProperty('height', bh.toFixed(1) + 'px', 'important');
+      v.style.setProperty('margin', '0', 'important');
+      v.style.setProperty('object-fit', 'fill', 'important');
+      v.style.setProperty('transform-origin', 'center center', 'important');
+      if (Math.abs(sx - 1.0) < 0.005 && Math.abs(sy - 1.0) < 0.005) {
+        v.style.setProperty('transform', 'none', 'important');
+      } else {
+        v.style.setProperty('transform', 'scale(' + sx.toFixed(4) + ',' + sy.toFixed(4) + ')', 'important');
+      }
+    }
+  }
+
+  window.__bananaApplyVideoTransform = applyVideoTransform;
+  window.__bananaSetAspect = function(mode) {
+    window.__bananaAspectMode = mode || 'fit';
+    applyVideoTransform();
+  };
+  window.__bananaSetFs = function(on) {
+    window.__bananaFsFlag = !!on;
+    applyVideoTransform();
+    if (on) {
+      setTimeout(applyVideoTransform, 150);
+      setTimeout(applyVideoTransform, 500);
+    }
+  };
+  window.__bananaExitFs = function() {
+    window.__bananaFsFlag = false;
+    try { if (document.fullscreenElement && document.exitFullscreen) document.exitFullscreen(); } catch(e) {}
+    try { if (document.webkitFullscreenElement && document.webkitExitFullscreen) document.webkitExitFullscreen(); } catch(e) {}
+    // Also click YouTube's exit-fullscreen button if it uses custom mobile fullscreen
+    var btn = document.querySelector('button.fullscreen-icon, .ytp-fullscreen-button[aria-pressed="true"], button[aria-label*="Sair da tela cheia"], button[aria-label*="Exit full screen"]');
+    if (btn) { try { btn.click(); } catch(e) {} }
+    applyVideoTransform();
+  };
+
+  function onFsChange() {
+    window.__bananaFsFlag = !!(document.fullscreenElement || document.webkitFullscreenElement);
+    applyVideoTransform();
+    setTimeout(applyVideoTransform, 200);
+  }
+  document.addEventListener('fullscreenchange', onFsChange, true);
+  document.addEventListener('webkitfullscreenchange', onFsChange, true);
+  window.addEventListener('resize', applyVideoTransform, true);
+  document.addEventListener('loadedmetadata', applyVideoTransform, true);
+  document.addEventListener('playing', applyVideoTransform, true);
+  setInterval(function() {
+    if (isFsNow()) applyVideoTransform();
+  }, 500);
+})();
+)JS";
+
+std::string BuildYouTubeQualityJs(int maxHeight) {
+    if (maxHeight <= 0) return "";
+    const char* ytQualStr = (maxHeight <= 360) ? "medium" : "large";
+    char buf[4096];
+    std::snprintf(buf, sizeof(buf), R"JS(
+(function() {
+  if (location.hostname.indexOf('youtube.com') === -1 && location.hostname.indexOf('youtu.be') === -1) return;
+  if (window.__bananaYtQualInstalled) return;
+  window.__bananaYtQualInstalled = true;
+  var MAX_H = %d;
+  var MAX_FPS = 32;
+
+  try {
+    var now = Date.now();
+    var exp = now + 86400000 * 30;
+    localStorage.setItem('yt-player-quality', JSON.stringify({data: JSON.stringify({quality: MAX_H, previousQuality: MAX_H}), expiration: exp, creation: now}));
+    localStorage.setItem('yt-player-av1-pref', JSON.stringify({data: '0', expiration: exp, creation: now}));
+  } catch (e) {}
+
+  // Force lightweight H.264 (avc1) @ <=30fps by rejecting heavy VP9/AV1/60fps in MSE
+  function wrapMse(Ctor) {
+    if (!Ctor || !Ctor.isTypeSupported) return;
+    var orig = Ctor.isTypeSupported.bind(Ctor);
+    Ctor.isTypeSupported = function(mime) {
+      if (typeof mime === 'string') {
+        var m = mime.toLowerCase();
+        if (m.indexOf('video/') !== -1) {
+          if (m.indexOf('vp9') !== -1 || m.indexOf('vp09') !== -1 || m.indexOf('av01') !== -1 || m.indexOf('av1') !== -1) {
+            return false;
+          }
+          var fpsMatch = m.match(/framerate\s*=\s*([0-9.]+)/);
+          if (fpsMatch && parseFloat(fpsMatch[1]) > MAX_FPS) return false;
+          var hMatch = m.match(/height\s*=\s*([0-9]+)/);
+          if (hMatch && parseInt(hMatch[1], 10) > MAX_H) return false;
+        }
+      }
+      return orig(mime);
+    };
+  }
+  if (window.MediaSource) wrapMse(window.MediaSource);
+  if (window.ManagedMediaSource) wrapMse(window.ManagedMediaSource);
+
+  if (navigator.mediaCapabilities && navigator.mediaCapabilities.decodingInfo) {
+    var origDecode = navigator.mediaCapabilities.decodingInfo.bind(navigator.mediaCapabilities);
+    navigator.mediaCapabilities.decodingInfo = function(cfg) {
+      if (cfg && cfg.video) {
+        var ct = (cfg.video.contentType || '').toLowerCase();
+        var tooTall = (cfg.video.height && cfg.video.height > MAX_H);
+        var tooFast = (cfg.video.framerate && cfg.video.framerate > MAX_FPS);
+        var heavyCodec = (ct.indexOf('vp9') !== -1 || ct.indexOf('vp09') !== -1 || ct.indexOf('av01') !== -1 || ct.indexOf('av1') !== -1);
+        if (tooTall || tooFast || heavyCodec) {
+          return Promise.resolve({supported: false, smooth: false, powerEfficient: false});
+        }
+      }
+      return origDecode(cfg);
+    };
+  }
+
+  // Also gently nudge YouTube's internal player API if exposed
+  setInterval(function() {
+    var p = document.getElementById('movie_player');
+    if (p && p.setPlaybackQualityRange && p.getPlaybackQuality) {
+      var cur = p.getPlaybackQuality();
+      if (cur === 'hd720' || cur === 'hd1080' || cur === 'hd1440' || cur === 'hd2160' || (MAX_H <= 360 && cur === 'large')) {
+        try { p.setPlaybackQualityRange('%s', '%s'); } catch(e) {}
+      }
+    }
+  }, 2000);
+})();
+)JS", maxHeight, ytQualStr, ytQualStr);
+    return buf;
+}
+
+// -------------------- ENUMS & LOCALIZATION --------------------
+enum class Lang { PtBr = 0, En = 1 };
+
+enum class ThemeMode {
+    ZenDark = 0,
+    PureBlack = 1,
+    ZenLight = 2
+};
+
+enum class SearchEngine {
+    DdgLite = 0,
+    DuckDuckGo = 1,
+    Google = 2,
+    Brave = 3
+};
+
+enum class VideoAspect {
+    Fit = 0,
+    Zoom14_9 = 1,
+    Crop = 2,
+    Stretch = 3
+};
+
+enum class VideoQuality {
+    Auto = 0,
+    Cap480p = 1,
+    Cap360p = 2
+};
+
+enum class SettingsSection {
+    General = 0,
+    Appearance = 1,
+    Browsing = 2,
+    Privacy = 3,
+    Controls = 4,
+    About = 5
+};
+
+const char* VideoAspectCssKey(VideoAspect a) {
+    switch (a) {
+        case VideoAspect::Zoom14_9: return "14-9";
+        case VideoAspect::Crop:     return "crop";
+        case VideoAspect::Stretch:  return "stretch";
+        default:                    return "fit";
+    }
+}
+
+const char* VideoAspectLabel(VideoAspect a, Lang l) {
+    if (l == Lang::PtBr) {
+        switch (a) {
+            case VideoAspect::Fit:      return "Original (Fit)";
+            case VideoAspect::Zoom14_9: return "Zoom 14:9";
+            case VideoAspect::Crop:     return "Preencher (Crop)";
+            case VideoAspect::Stretch:  return "Esticar (Stretch)";
+        }
+    } else {
+        switch (a) {
+            case VideoAspect::Fit:      return "Original (Fit)";
+            case VideoAspect::Zoom14_9: return "Zoom 14:9";
+            case VideoAspect::Crop:     return "Fill (Crop)";
+            case VideoAspect::Stretch:  return "Stretch (Fill)";
+        }
+    }
+    return "Original";
+}
+
+const char* SearchEngineHome(SearchEngine e) {
+    switch (e) {
+        case SearchEngine::DuckDuckGo: return "https://duckduckgo.com";
+        case SearchEngine::Google:     return "https://www.google.com";
+        case SearchEngine::Brave:      return "https://search.brave.com";
+        default:                       return "https://lite.duckduckgo.com";
+    }
+}
+
+std::string SearchEngineQueryUrl(SearchEngine e, const std::string& encodedQuery) {
+    switch (e) {
+        case SearchEngine::DuckDuckGo: return "https://duckduckgo.com/?q=" + encodedQuery;
+        case SearchEngine::Google:     return "https://www.google.com/search?q=" + encodedQuery;
+        case SearchEngine::Brave:      return "https://search.brave.com/search?q=" + encodedQuery;
+        default:                       return "https://lite.duckduckgo.com/lite/?q=" + encodedQuery;
+    }
+}
+
+struct UiStrings {
+    const char* tabKeyboard;
+    const char* tabLibrary;
+    const char* subBookmarks;
+    const char* subHistory;
+    const char* subDownloads;
+    const char* goBtn;
+    const char* sendBtn;
+    const char* spaceKey;
+    const char* typingPage;
+    const char* typingUrl;
+    const char* newTab;
+    const char* noBookmarks;
+    const char* noHistory;
+    const char* noDownloads;
+    // Settings sidebar
+    const char* secGeneral;
+    const char* secAppearance;
+    const char* secBrowsing;
+    const char* secPrivacy;
+    const char* secControls;
+    const char* secAbout;
+    // Settings labels
+    const char* languageLbl;
+    const char* exitSectionLbl;
+    const char* exitBrowserBtn;
+    const char* exitHint;
+    const char* themeLbl;
+    const char* themeZenDark;
+    const char* themePureBlack;
+    const char* themeLight;
+    const char* accentLbl;
+    const char* modeLbl;
+    const char* modeMobile;
+    const char* modeDesktop;
+    const char* searchLbl;
+    const char* aspectLbl;
+    const char* aspectHint;
+    const char* defaultZoomLbl;
+    const char* adBlockTitle;
+    const char* adBlockDesc;
+    const char* clearDataBtn;
+    const char* clearedMsg;
+    const char* cinemaLbl;
+    const char* ytQualLbl;
+    const char* ytQualHint;
+    const char* ytQualAuto;
+    const char* ytQual480;
+    const char* ytQual360;
+    const char* liteModeTitle;
+    const char* liteModeDesc;
+    const char* glassTitle;
+    const char* glassDesc;
+    const char* imgOptTitle;
+    const char* imgOptDesc;
+    const char* exitFsBtn;
+    const char* enterFsBtn;
+};
+
+const UiStrings kStrPt = {
+    "Teclado",
+    "Biblioteca",
+    "★ Favoritos",
+    "Histórico",
+    "Downloads",
+    "IR",
+    "Enviar",
+    "Espaço",
+    "Página",
+    "URL",
+    "Nova Aba",
+    "Nenhum favorito salvo. Toque em ★ para salvar a página atual.",
+    "Nenhum site visitado ainda.",
+    "Nenhum download ainda. Arquivos salvos em /data/Downloads/.",
+    "Geral",
+    "Aparência",
+    "Navegação",
+    "Privacidade",
+    "Controles",
+    "Sobre",
+    "Idioma",
+    "Encerrar",
+    "Sair do BananaBrowser",
+    "Salva suas abas e volta para o menu do BananaOS.",
+    "Tema",
+    "Escuro Zen",
+    "Preto Puro",
+    "Claro",
+    "Cor de destaque",
+    "Modo de navegação",
+    "Mobile (Celular)",
+    "Desktop (PC)",
+    "Buscador padrão",
+    "Proporção de vídeo (Tela Cheia)",
+    "Dica: aperte R2 no vídeo para alternar na hora.",
+    "Zoom padrão das páginas",
+    "Bloqueador de anúncios (AdBlock)",
+    "Bloqueia rastreadores, banners e anúncios do YouTube.",
+    "Limpar cache e cookies",
+    "Dados limpos!",
+    "Cinema",
+    "Qualidade máx. YouTube (H.264 30fps)",
+    "Reduz muito o uso da CPU na tela 640x480.",
+    "Automático",
+    "480p (Ideal)",
+    "360p (Ultra leve)",
+    "Modo Leve (Discord / sites pesados)",
+    "Desativa blur, sombras e animações CSS pesadas.",
+    "Botões Liquid Glass",
+    "Gradiente e contorno com brilho (desligue para modo Flat).",
+    "Otimizar imagens 4K (≤ 800px)",
+    "Reduz imagens gigantes sem alterar o layout dos sites.",
+    "✕ Sair FS",
+    "Tela Cheia"
+};
+
+const UiStrings kStrEn = {
+    "Keyboard",
+    "Library",
+    "★ Bookmarks",
+    "History",
+    "Downloads",
+    "GO",
+    "Send",
+    "Space",
+    "Page",
+    "URL",
+    "New Tab",
+    "No bookmarks yet. Tap ★ to save the current page.",
+    "No recent history yet.",
+    "No downloads yet. Files are saved to /data/Downloads/.",
+    "General",
+    "Appearance",
+    "Browsing",
+    "Privacy",
+    "Controls",
+    "About",
+    "Language",
+    "Exit",
+    "Exit BananaBrowser",
+    "Saves your open tabs and returns to BananaOS.",
+    "Theme",
+    "Zen Dark",
+    "Pure Black",
+    "Light",
+    "Accent color",
+    "Browsing mode",
+    "Mobile",
+    "Desktop",
+    "Default search engine",
+    "Video aspect ratio (Fullscreen)",
+    "Tip: press R2 during fullscreen video to cycle live.",
+    "Default page zoom",
+    "Ad blocker (AdBlock)",
+    "Blocks trackers, banners, and YouTube ads natively.",
+    "Clear cache & cookies",
+    "Data cleared!",
+    "Cinema",
+    "YouTube Max Quality (H.264 30fps)",
+    "Cuts CPU load dramatically on 640x480 screen.",
+    "Auto",
+    "480p (Best)",
+    "360p (Fastest)",
+    "Lite Mode (Discord / heavy sites)",
+    "Disables heavy CSS blur, shadows, and animations.",
+    "Liquid Glass Buttons",
+    "Glossy gradient & directional rim (turn off for Flat).",
+    "Optimize 4K Images (≤ 800px)",
+    "Downscales huge images without breaking site layout.",
+    "✕ Exit FS",
+    "Fullscreen"
+};
+
+const UiStrings& S(Lang l) { return (l == Lang::PtBr) ? kStrPt : kStrEn; }
+
+struct AccentOption {
+    const char* namePt;
+    const char* nameEn;
+    ImVec4 color;
+    ImVec4 colorSoft; // secondary gradient color for Zen-style active highlight
+    ImVec4 textOnAccent;
+};
+
+const AccentOption kAccents[] = {
+    {"Banana",   "Banana",  ImVec4(0.95f, 0.76f, 0.12f, 1.0f), ImVec4(0.98f, 0.56f, 0.14f, 1.0f), ImVec4(0.07f, 0.07f, 0.08f, 1.0f)},
+    {"Azul",     "Blue",    ImVec4(0.24f, 0.52f, 0.96f, 1.0f), ImVec4(0.36f, 0.36f, 0.95f, 1.0f), ImVec4(1.00f, 1.00f, 1.00f, 1.0f)},
+    {"Ciano",    "Cyan",    ImVec4(0.06f, 0.62f, 0.72f, 1.0f), ImVec4(0.16f, 0.48f, 0.88f, 1.0f), ImVec4(1.00f, 1.00f, 1.00f, 1.0f)},
+    {"Verde",    "Green",   ImVec4(0.16f, 0.78f, 0.42f, 1.0f), ImVec4(0.08f, 0.68f, 0.60f, 1.0f), ImVec4(0.05f, 0.08f, 0.06f, 1.0f)},
+    {"Roxo",     "Purple",  ImVec4(0.64f, 0.36f, 0.96f, 1.0f), ImVec4(0.88f, 0.32f, 0.68f, 1.0f), ImVec4(1.00f, 1.00f, 1.00f, 1.0f)},
+    {"Rosa",     "Pink",    ImVec4(0.92f, 0.32f, 0.60f, 1.0f), ImVec4(0.68f, 0.34f, 0.95f, 1.0f), ImVec4(1.00f, 1.00f, 1.00f, 1.0f)},
+    {"Laranja",  "Orange",  ImVec4(0.96f, 0.46f, 0.14f, 1.0f), ImVec4(0.95f, 0.28f, 0.36f, 1.0f), ImVec4(1.00f, 1.00f, 1.00f, 1.0f)},
+    {"Vermelho", "Red",     ImVec4(0.92f, 0.27f, 0.30f, 1.0f), ImVec4(0.96f, 0.44f, 0.22f, 1.0f), ImVec4(1.00f, 1.00f, 1.00f, 1.0f)}
+};
+constexpr int kAccentCount = static_cast<int>(sizeof(kAccents) / sizeof(kAccents[0]));
+
+// -------------------- SYSTEM HELPERS --------------------
+size_t GetTotalRamMb() {
+    std::ifstream f("/proc/meminfo");
+    std::string key;
+    size_t kb = 0;
+    while (f >> key >> kb) {
+        if (key == "MemTotal:") return kb / 1024;
+        std::string rest;
+        std::getline(f, rest);
+    }
+    return 3072;
+}
+
+void SetBottomBacklightPower(bool on) {
+    // On RG DS DTB: backlight0 is bottom screen (DSI-1), backlight1 is top screen (DSI-2)
+    std::ofstream f("/sys/class/backlight/backlight0/bl_power");
+    if (f) f << (on ? "0\n" : "4\n");
+}
+
+struct BatteryStatus {
+    int percent = -1;
+    bool charging = false;
+};
+
+BatteryStatus ReadBatteryStatus() {
+    static const char* kDirs[] = {
+        "/sys/class/power_supply/battery",
+        "/sys/class/power_supply/BAT0",
+        "/sys/class/power_supply/rk817-battery"
+    };
+    BatteryStatus bs;
+    for (const char* dir : kDirs) {
+        std::ifstream f(std::string(dir) + "/capacity");
+        int val = -1;
+        if (f >> val && val >= 0 && val <= 100) {
+            bs.percent = val;
+            std::ifstream sf(std::string(dir) + "/status");
+            std::string st;
+            if (sf >> st) {
+                bs.charging = (st == "Charging" || st == "Full");
+            }
+            return bs;
+        }
+    }
+    return bs;
+}
+
+std::string GetClockText() {
+    std::time_t now = std::time(nullptr);
+    std::tm tmBuf{};
+    localtime_r(&now, &tmBuf);
+    char buf[16];
+    std::snprintf(buf, sizeof(buf), "%02d:%02d", tmBuf.tm_hour, tmBuf.tm_min);
+    return buf;
+}
+
+// -------------------- DOMAIN & UTF8 HELPERS --------------------
+std::string ExtractDomain(const std::string& url) {
+    size_t pos = url.find("://");
+    size_t start = (pos == std::string::npos) ? 0 : pos + 3;
+    size_t end = url.find_first_of("/:?#", start);
+    std::string host = (end == std::string::npos) ? url.substr(start) : url.substr(start, end - start);
+    for (char& c : host) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return host;
+}
+
+std::string SanitizeFilename(const std::string& s) {
+    std::string out;
+    out.reserve(s.size());
+    for (char c : s) {
+        if (std::isalnum(static_cast<unsigned char>(c)) || c == '.' || c == '-' || c == '_') out.push_back(c);
+        else out.push_back('_');
+    }
+    return out.empty() ? "default" : out;
+}
+
+std::string TruncateUtf8(const std::string& s, size_t maxChars) {
+    size_t count = 0;
+    size_t i = 0;
+    while (i < s.size() && count < maxChars) {
+        unsigned char c = static_cast<unsigned char>(s[i]);
+        size_t step = 1;
+        if ((c & 0xE0) == 0xC0) step = 2;
+        else if ((c & 0xF0) == 0xE0) step = 3;
+        else if ((c & 0xF8) == 0xF0) step = 4;
+        if (i + step > s.size()) break;
+        i += step;
+        count++;
+    }
+    if (i < s.size()) return s.substr(0, i) + "...";
+    return s;
+}
+
+void PopLastUtf8Char(std::string& s) {
+    while (!s.empty()) {
+        unsigned char c = static_cast<unsigned char>(s.back());
+        s.pop_back();
+        if ((c & 0xC0) != 0x80) break;
+    }
+}
+
+std::vector<uint32_t> DecodeUtf8Codepoints(const std::string& s) {
+    std::vector<uint32_t> out;
+    size_t i = 0;
+    while (i < s.size()) {
+        unsigned char c = static_cast<unsigned char>(s[i]);
+        uint32_t cp = 0;
+        if (c < 0x80) {
+            cp = c;
+            i += 1;
+        } else if ((c & 0xE0) == 0xC0 && i + 1 < s.size()) {
+            cp = ((c & 0x1F) << 6) | (static_cast<unsigned char>(s[i + 1]) & 0x3F);
+            i += 2;
+        } else if ((c & 0xF0) == 0xE0 && i + 2 < s.size()) {
+            cp = ((c & 0x0F) << 12) | ((static_cast<unsigned char>(s[i + 1]) & 0x3F) << 6) |
+                 (static_cast<unsigned char>(s[i + 2]) & 0x3F);
+            i += 3;
+        } else if ((c & 0xF8) == 0xF0 && i + 3 < s.size()) {
+            cp = ((c & 0x07) << 18) | ((static_cast<unsigned char>(s[i + 1]) & 0x3F) << 12) |
+                 ((static_cast<unsigned char>(s[i + 2]) & 0x3F) << 6) |
+                 (static_cast<unsigned char>(s[i + 3]) & 0x3F);
+            i += 4;
+        } else {
+            i += 1;
+            continue;
+        }
+        out.push_back(cp);
+    }
+    return out;
+}
+
+// -------------------- EVDEV TOUCHSCREEN --------------------
+struct TouchDevice {
+    int fd = -1;
+    std::string path;
+    std::string name;
+    std::string sysPath;
+    bool useMt = false;
+    int minX = 0, maxX = 640;
+    int minY = 0, maxY = 480;
+    int curX = 0, curY = 0;
+    bool down = false;
+    bool prevDown = false;
+    bool dirty = false;
+    bool isTopPanel = false;
+};
+
+static bool TestBit(const unsigned long* array, int bit) {
+    return (array[bit / (8 * sizeof(unsigned long))] >> (bit % (8 * sizeof(unsigned long)))) & 1UL;
+}
+
+std::vector<TouchDevice> OpenTouchDevices() {
+    std::vector<TouchDevice> devs;
+    for (int i = 0; i < 20; ++i) {
+        std::string path = "/dev/input/event" + std::to_string(i);
+        int fd = ::open(path.c_str(), O_RDONLY | O_NONBLOCK);
+        if (fd < 0) continue;
+
+        unsigned long evBits[(EV_MAX + 8 * sizeof(unsigned long) - 1) / (8 * sizeof(unsigned long))] = {};
+        if (::ioctl(fd, EVIOCGBIT(0, sizeof(evBits)), evBits) < 0 ||
+            !TestBit(evBits, EV_ABS) || !TestBit(evBits, EV_KEY)) {
+            ::close(fd);
+            continue;
+        }
+
+        unsigned long keyBits[(KEY_MAX + 8 * sizeof(unsigned long) - 1) / (8 * sizeof(unsigned long))] = {};
+        ::ioctl(fd, EVIOCGBIT(EV_KEY, sizeof(keyBits)), keyBits);
+        if (!TestBit(keyBits, BTN_TOUCH)) {
+            ::close(fd);
+            continue;
+        }
+
+        unsigned long absBits[(ABS_MAX + 8 * sizeof(unsigned long) - 1) / (8 * sizeof(unsigned long))] = {};
+        ::ioctl(fd, EVIOCGBIT(EV_ABS, sizeof(absBits)), absBits);
+
+        bool hasMt = TestBit(absBits, ABS_MT_POSITION_X) && TestBit(absBits, ABS_MT_POSITION_Y);
+        bool hasSt = TestBit(absBits, ABS_X) && TestBit(absBits, ABS_Y);
+        if (!hasMt && !hasSt) {
+            ::close(fd);
+            continue;
+        }
+
+        char nameBuf[128] = "unknown";
+        ::ioctl(fd, EVIOCGNAME(sizeof(nameBuf)), nameBuf);
+
+        std::error_code ec;
+        std::string sysPath = fs::canonical("/sys/class/input/event" + std::to_string(i) + "/device", ec).string();
+
+        struct input_absinfo absX{}, absY{};
+        ::ioctl(fd, EVIOCGABS(hasMt ? ABS_MT_POSITION_X : ABS_X), &absX);
+        ::ioctl(fd, EVIOCGABS(hasMt ? ABS_MT_POSITION_Y : ABS_Y), &absY);
+
+        TouchDevice td;
+        td.fd = fd;
+        td.path = path;
+        td.name = nameBuf;
+        td.sysPath = sysPath;
+        td.useMt = hasMt;
+        td.minX = absX.minimum;
+        td.maxX = (absX.maximum > absX.minimum) ? absX.maximum : g_panelW;
+        td.minY = absY.minimum;
+        td.maxY = (absY.maximum > absY.minimum) ? absY.maximum : g_panelH;
+        devs.push_back(std::move(td));
+    }
+
+    // Permanent RG DS DTB hardware mapping: fe5c0000 = top, fe5e0000 = bottom
+    bool matchedHardware = false;
+    for (auto& td : devs) {
+        if (td.sysPath.find("fe5c0000") != std::string::npos) {
+            td.isTopPanel = true;
+            matchedHardware = true;
+        } else if (td.sysPath.find("fe5e0000") != std::string::npos) {
+            td.isTopPanel = false;
+            matchedHardware = true;
+        }
+    }
+
+    if (!matchedHardware) {
+        std::sort(devs.begin(), devs.end(), [](const TouchDevice& a, const TouchDevice& b) {
+            if (a.sysPath != b.sysPath) return a.sysPath < b.sysPath;
+            return a.path < b.path;
+        });
+        if (devs.size() == 1) {
+            devs[0].isTopPanel = false;
+        } else if (devs.size() >= 2) {
+            devs[0].isTopPanel = true;
+            devs[1].isTopPanel = false;
+        }
+    }
+
+    for (size_t i = 0; i < devs.size(); ++i) {
+        std::fprintf(stderr, "[touch] #%zu %s (%s | sys=%s) panel=%s\n",
+                     i, devs[i].path.c_str(), devs[i].name.c_str(),
+                     devs[i].sysPath.c_str(), devs[i].isTopPanel ? "TOP" : "BOTTOM");
+    }
+    return devs;
+}
+
+struct AppState;
+static void DispatchTopTouch(AppState& app, float x, float y, bool down, bool prevDown);
+static void MarkUserActivity(AppState& app);
+static bool WakeCinemaModeIfActive(AppState& app, bool down);
+
+void PollTouchDevices(std::vector<TouchDevice>& devs, AppState& app) {
+    ImGuiIO& io = ImGui::GetIO();
+    for (auto& td : devs) {
+        struct input_event ev{};
+        while (::read(td.fd, &ev, sizeof(ev)) == sizeof(ev)) {
+            if (ev.type == EV_ABS) {
+                if ((td.useMt && ev.code == ABS_MT_POSITION_X) || (!td.useMt && ev.code == ABS_X)) {
+                    td.curX = ev.value;
+                    td.dirty = true;
+                } else if ((td.useMt && ev.code == ABS_MT_POSITION_Y) || (!td.useMt && ev.code == ABS_Y)) {
+                    td.curY = ev.value;
+                    td.dirty = true;
+                } else if (td.useMt && ev.code == ABS_MT_TRACKING_ID) {
+                    td.down = (ev.value >= 0);
+                    td.dirty = true;
+                }
+            } else if (ev.type == EV_KEY && ev.code == BTN_TOUCH) {
+                td.down = (ev.value != 0);
+                td.dirty = true;
+            } else if (ev.type == EV_SYN && ev.code == SYN_REPORT && td.dirty) {
+                td.dirty = false;
+                MarkUserActivity(app);
+                float nx = static_cast<float>(td.curX - td.minX) / static_cast<float>(td.maxX - td.minX);
+                float ny = static_cast<float>(td.curY - td.minY) / static_cast<float>(td.maxY - td.minY);
+                nx = std::clamp(nx, 0.0f, 1.0f);
+                ny = std::clamp(ny, 0.0f, 1.0f);
+                if (td.isTopPanel) {
+                    float px = nx * static_cast<float>(g_panelW);
+                    float py = ny * static_cast<float>(g_panelH);
+                    DispatchTopTouch(app, px, py, td.down, td.prevDown);
+                    td.prevDown = td.down;
+                } else {
+                    if (WakeCinemaModeIfActive(app, td.down)) continue;
+                    float px = static_cast<float>(g_panelW) + nx * static_cast<float>(g_panelW);
+                    float py = ny * static_cast<float>(g_panelH);
+                    io.AddMouseSourceEvent(ImGuiMouseSource_TouchScreen);
+                    io.AddMousePosEvent(px, py);
+                    io.AddMouseButtonEvent(0, td.down);
+                }
+            }
+        }
+    }
+}
+
+// -------------------- IMGUI TOUCH DRAG-TO-SCROLL HELPER --------------------
+struct ChildTouchScrollState {
+    bool tracking = false;
+    bool dragging = false;
+    ImVec2 startPos{0, 0};
+    ImVec2 lastPos{0, 0};
+    float velX = 0.0f;
+    float velY = 0.0f;
+};
+
+static std::unordered_map<ImGuiID, ChildTouchScrollState> g_childScrollStates;
+
+void HandleTouchDragScroll(AppState& app, bool allowVertical = true, bool allowHorizontal = false) {
+    ImGuiWindow* win = ImGui::GetCurrentWindow();
+    if (!win) return;
+    ImGuiIO& io = ImGui::GetIO();
+    auto& st = g_childScrollStates[win->ID];
+
+    bool hovered = ImGui::IsWindowHovered(
+        ImGuiHoveredFlags_AllowWhenBlockedByActiveItem | ImGuiHoveredFlags_ChildWindows
+    );
+
+    if (hovered && ImGui::IsMouseClicked(0)) {
+        // Avoid hijacking the scrollbar thumb itself
+        bool nearRightBar = allowVertical && (win->ScrollMax.y > 0.0f) &&
+                            (io.MousePos.x >= win->Rect().Max.x - Sx(18.0f));
+        bool nearBottomBar = allowHorizontal && (win->ScrollMax.x > 0.0f) &&
+                             (io.MousePos.y >= win->Rect().Max.y - Sx(16.0f));
+        if (!nearRightBar && !nearBottomBar) {
+            st.tracking = true;
+            st.dragging = false;
+            st.startPos = io.MousePos;
+            st.lastPos = io.MousePos;
+            st.velX = 0.0f;
+            st.velY = 0.0f;
+        }
+    }
+
+    if (st.tracking) {
+        if (ImGui::IsMouseDown(0)) {
+            float totalDx = io.MousePos.x - st.startPos.x;
+            float totalDy = io.MousePos.y - st.startPos.y;
+            float dx = io.MousePos.x - st.lastPos.x;
+            float dy = io.MousePos.y - st.lastPos.y;
+
+            if (!st.dragging) {
+                bool crossedV = allowVertical && (std::abs(totalDy) > Sx(9.0f));
+                bool crossedH = allowHorizontal && (std::abs(totalDx) > Sx(9.0f));
+                if (crossedV || crossedH) {
+                    st.dragging = true;
+                    // Cancel any active button press underneath so releasing after scrolling won't click it!
+                    ImGui::ClearActiveID();
+                }
+            }
+
+            if (st.dragging) {
+                ImGui::ClearActiveID();
+                if (allowVertical && std::abs(dy) > 0.1f) {
+                    float nextY = std::clamp(win->Scroll.y - dy, 0.0f, win->ScrollMax.y);
+                    ImGui::SetScrollY(nextY);
+                    st.velY = st.velY * 0.45f + (-dy) * 0.55f;
+                }
+                if (allowHorizontal && std::abs(dx) > 0.1f) {
+                    float nextX = std::clamp(win->Scroll.x - dx, 0.0f, win->ScrollMax.x);
+                    ImGui::SetScrollX(nextX);
+                    st.velX = st.velX * 0.45f + (-dx) * 0.55f;
+                }
+                MarkUserActivity(app);
+            }
+            st.lastPos = io.MousePos;
+        } else {
+            if (st.dragging) {
+                ImGui::ClearActiveID();
+                st.velX = std::clamp(st.velX * 1.15f, -40.0f, 40.0f);
+                st.velY = std::clamp(st.velY * 1.15f, -45.0f, 45.0f);
+            }
+            st.tracking = false;
+            st.dragging = false;
+        }
+    } else {
+        // Gentle kinetic momentum after finger release
+        if (allowVertical && std::abs(st.velY) > 0.35f) {
+            float nextY = std::clamp(win->Scroll.y + st.velY, 0.0f, win->ScrollMax.y);
+            ImGui::SetScrollY(nextY);
+            st.velY *= 0.89f;
+            if (nextY <= 0.0f || nextY >= win->ScrollMax.y) st.velY = 0.0f;
+            MarkUserActivity(app);
+        } else {
+            st.velY = 0.0f;
+        }
+
+        if (allowHorizontal && std::abs(st.velX) > 0.35f) {
+            float nextX = std::clamp(win->Scroll.x + st.velX, 0.0f, win->ScrollMax.x);
+            ImGui::SetScrollX(nextX);
+            st.velX *= 0.89f;
+            if (nextX <= 0.0f || nextX >= win->ScrollMax.x) st.velX = 0.0f;
+            MarkUserActivity(app);
+        } else {
+            st.velX = 0.0f;
+        }
+    }
+}
+
+// -------------------- FAVICON & DOWNLOADS --------------------
+struct FaviconEntry {
+    GLuint texId = 0;
+    bool requested = false;
+    bool readyToUpload = false;
+    std::vector<uint8_t> rgba;
+};
+
+struct FaviconFetchCtx {
+    AppState* app;
+    std::string domain;
+};
+
+struct DownloadItem {
+    std::string filename;
+    std::string destination;
+    double progress = 0.0;
+    bool finished = false;
+    bool failed = false;
+};
+
+enum class DeckMode {
+    Keyboard,
+    Library,
+    Settings
+};
+
+enum class LibrarySubTab {
+    Bookmarks,
+    History,
+    Downloads
+};
+
+enum class KbLayer {
+    Alpha,
+    Sym,
+    Accents
+};
+
+struct Bookmark {
+    std::string title;
+    std::string url;
+};
+
+struct WebTab {
+    int id = 0;
+    std::string title = "Nova Aba";
+    std::string url;
+    int zoomPct = 80;
+    uint32_t zoomApplyAtMs = 0;
+    bool zoomDirty = false;
+    bool loading = true;
+    bool loadFinished = false;
+    double loadProgress = 0.0;
+    bool hibernated = false;
+    uint32_t lastActiveMs = 0;
+
+    struct wpe_view_backend_exportable_fdo* exportable = nullptr;
+    struct wpe_view_backend* wpeBackend = nullptr;
+    WebKitWebView* webView = nullptr;
+
+    GLuint texId = 0;
+    std::vector<uint32_t> rgbaBuf;
+    bool texDirty = false;
+    int framesReceived = 0;
+
+    struct wpe_fdo_egl_exported_image* currentEglImg = nullptr;
+    struct wpe_fdo_egl_exported_image* pendingEglImg = nullptr;
+    bool eglImgDirty = false;
+    bool needsFrameComplete = false;
+};
+
+static PFNGLEGLIMAGETARGETTEXTURE2DOESPROC g_glEGLImageTargetTexture2DOES = nullptr;
+static bool g_hasBgraExt = false;
+
+static void OnExportFdoEglImage(void* data, struct wpe_fdo_egl_exported_image* image) {
+    auto* tab = static_cast<WebTab*>(data);
+    if (tab->pendingEglImg) {
+        wpe_view_backend_exportable_fdo_egl_dispatch_release_exported_image(tab->exportable, tab->pendingEglImg);
+    }
+    tab->pendingEglImg = image;
+    tab->eglImgDirty = true;
+    tab->needsFrameComplete = true; // paced to VSync after SDL_GL_SwapWindow!
+    tab->framesReceived++;
+    if (tab->framesReceived == 1) {
+        std::fprintf(stderr, "[wpe] First HW EGLImage frame received: %ux%u\n",
+                     wpe_fdo_egl_exported_image_get_width(image),
+                     wpe_fdo_egl_exported_image_get_height(image));
+    }
+}
+
+static void OnExportShmBuffer(void* data, struct wpe_fdo_shm_exported_buffer* buffer) {
+    auto* tab = static_cast<WebTab*>(data);
+    struct wl_shm_buffer* shm = wpe_fdo_shm_exported_buffer_get_shm_buffer(buffer);
+    if (shm) {
+        wl_shm_buffer_begin_access(shm);
+        const auto* src = static_cast<const uint8_t*>(wl_shm_buffer_get_data(shm));
+        int w = wl_shm_buffer_get_width(shm);
+        int h = wl_shm_buffer_get_height(shm);
+        int stride = wl_shm_buffer_get_stride(shm);
+
+        if (src && w > 0 && h > 0) {
+            int copyW = std::min(w, g_panelW);
+            int copyH = std::min(h, g_panelH);
+            if (g_hasBgraExt && stride == g_panelW * 4 && copyW == g_panelW) {
+                std::memcpy(tab->rgbaBuf.data(), src, static_cast<size_t>(copyH) * g_panelW * 4);
+            } else if (g_hasBgraExt) {
+                for (int y = 0; y < copyH; ++y) {
+                    std::memcpy(&tab->rgbaBuf[y * g_panelW], src + y * stride, static_cast<size_t>(copyW) * 4);
+                }
+            } else {
+                for (int y = 0; y < copyH; ++y) {
+                    const auto* row = reinterpret_cast<const uint32_t*>(src + y * stride);
+                    uint32_t* dst = &tab->rgbaBuf[y * g_panelW];
+                    for (int x = 0; x < copyW; ++x) {
+                        uint32_t p = row[x];
+                        dst[x] = (p & 0xFF00FF00u) | ((p & 0x000000FFu) << 16) | ((p & 0x00FF0000u) >> 16);
+                    }
+                }
+            }
+            tab->texDirty = true;
+            tab->framesReceived++;
+            if (tab->framesReceived == 1) {
+                std::fprintf(stderr, "[wpe] First SHM frame received: %dx%d (stride=%d)\n", w, h, stride);
+            }
+        }
+        wl_shm_buffer_end_access(shm);
+    }
+
+    wpe_view_backend_exportable_fdo_dispatch_release_shm_exported_buffer(tab->exportable, buffer);
+    tab->needsFrameComplete = true;
+}
+
+static const struct wpe_view_backend_exportable_fdo_client kFdoClient = {
+    nullptr, nullptr, OnExportShmBuffer, nullptr, nullptr
+};
+
+static const struct wpe_view_backend_exportable_fdo_egl_client kFdoEglClient = {
+    nullptr, OnExportFdoEglImage, OnExportShmBuffer, nullptr, nullptr
+};
+
+static void OnUriChanged(WebKitWebView* view, GParamSpec*, gpointer userData);
+static void OnTitleChanged(WebKitWebView* view, GParamSpec*, gpointer userData);
+static void OnProgressChanged(WebKitWebView* view, GParamSpec*, gpointer userData);
+static void OnLoadFailed(WebKitWebView*, WebKitLoadEvent, gchar* failingUri, GError* error, gpointer);
+static void OnWebProcessTerminated(WebKitWebView*, WebKitWebProcessTerminationReason reason, gpointer);
+static void OnLoadChanged(WebKitWebView* view, WebKitLoadEvent event, gpointer userData);
+static void OnFaviconFetched(GObject* source, GAsyncResult* res, gpointer userData);
+static void OnDownloadStarted(WebKitNetworkSession*, WebKitDownload* download, gpointer userData);
+
+struct AppState {
+    std::string dataDir = "./userdata";
+    std::string favDir = "./userdata/favicons";
+    std::string downloadDir = "/data/Downloads";
+
+    WebKitWebContext* webContext = nullptr;
+    WebKitNetworkSession* networkSession = nullptr;
+    WebKitWebsiteDataManager* dataManager = nullptr; // owned by networkSession
+    WebKitUserContentManager* contentManager = nullptr;
+    WebKitUserContentFilterStore* filterStore = nullptr;
+    WebKitUserContentFilter* adBlockFilter = nullptr;
+    WebKitUserScript* polyfillScript = nullptr;
+    WebKitUserStyleSheet* baseUxStyle = nullptr;
+    WebKitUserScript* baseUxScript = nullptr;
+    WebKitUserStyleSheet* liteModeStyle = nullptr;
+    WebKitUserScript* imageOptScript = nullptr;
+    WebKitUserScript* ytQualityScript480 = nullptr;
+    WebKitUserScript* ytQualityScript360 = nullptr;
+    WebKitUserStyleSheet* adBlockStyle = nullptr;
+    WebKitUserScript* adBlockScript = nullptr;
+    SoupSession* soupSession = nullptr;
+
+    std::vector<WebTab*> tabs;
+    int activeTabIdx = 0;
+    int nextTabId = 1;
+
+    char urlBuf[512] = "https://lite.duckduckgo.com";
+    DeckMode mode = DeckMode::Keyboard;
+    LibrarySubTab libSub = LibrarySubTab::Bookmarks;
+    SettingsSection settingsSec = SettingsSection::General;
+    KbLayer kbLayer = KbLayer::Alpha;
+    bool shiftOn = false;
+    bool typeToPage = false;
+
+    // Settings (persisted)
+    Lang lang = Lang::PtBr;
+    ThemeMode theme = ThemeMode::ZenDark;
+    int accentIdx = 0;
+    bool mobileMode = true;
+    bool adBlockEnabled = true;
+    int defaultZoomPct = 80;
+    SearchEngine searchEngine = SearchEngine::DdgLite;
+    VideoAspect videoAspect = VideoAspect::Fit;
+    VideoQuality videoQuality = VideoQuality::Cap480p;
+    bool liteMode = false;
+    bool glassButtons = true;
+    bool limitImages = true;
+
+    bool isFullscreen = false;
+    bool cinemaMode = false;
+    bool cinemaWakeSwallow = false;
+    uint32_t clearedToastUntil = 0;
+    std::string topToastText;
+    uint32_t topToastUntil = 0;
+
+    // Status bar cache (clock + battery + HW info)
+    std::string clockStr = "00:00";
+    BatteryStatus battery;
+    uint32_t lastSysPollMs = 0;
+    size_t totalRamMb = 3072;
+    std::string glRendererStr = "OpenGL ES 2.0";
+
+    std::vector<Bookmark> bookmarks;
+    std::vector<Bookmark> history;
+    std::vector<DownloadItem*> downloads;
+    std::unordered_map<std::string, FaviconEntry> favicons;
+
+    ImFont* fontRegular = nullptr;
+    ImFont* fontBold = nullptr;
+    ImFont* fontKeys = nullptr;
+
+    bool running = true;
+    bool hasGl = true;
+    bool useEgl = false;
+    uint32_t lastActivityMs = 0;
+
+    // Top-screen touch + kinetic momentum scrolling
+    float topStartX = 0.0f;
+    float topStartY = 0.0f;
+    float topLastX = 0.0f;
+    float topLastY = 0.0f;
+    bool topDragging = false;
+    bool topTouchActive = false;
+    uint32_t lastTopTapUpMs = 0;
+    float scrollVelX = 0.0f;
+    float scrollVelY = 0.0f;
+
+    bool isDarkUi() const { return theme != ThemeMode::ZenLight; }
+
+    WebTab* currentTab() { return tabs[activeTabIdx]; }
+
+    void syncUrlBuf() {
+        std::snprintf(urlBuf, sizeof(urlBuf), "%s", currentTab()->url.c_str());
+    }
+
+    void showTopToast(const std::string& msg, uint32_t durationMs = 1700) {
+        topToastText = msg;
+        topToastUntil = SDL_GetTicks() + durationMs;
+        lastActivityMs = SDL_GetTicks();
+    }
+
+    void updateTabActivityStates() {
+        uint32_t now = SDL_GetTicks();
+        for (int i = 0; i < static_cast<int>(tabs.size()); ++i) {
+            WebTab* t = tabs[i];
+            if (i == activeTabIdx) {
+                t->lastActiveMs = now;
+                if (t->hibernated || !t->webView) {
+                    wakeTab(t);
+                }
+                if (t->wpeBackend) {
+                    wpe_view_backend_add_activity_state(
+                        t->wpeBackend,
+                        wpe_view_activity_state_visible |
+                        wpe_view_activity_state_in_window |
+                        wpe_view_activity_state_focused
+                    );
+                }
+            } else if (t->wpeBackend) {
+                wpe_view_backend_remove_activity_state(
+                    t->wpeBackend,
+                    wpe_view_activity_state_visible | wpe_view_activity_state_focused
+                );
+            }
+        }
+    }
+
+    void hibernateTab(WebTab* t) {
+        if (!t || t->hibernated || !t->webView) return;
+        if (t->pendingEglImg) {
+            wpe_view_backend_exportable_fdo_egl_dispatch_release_exported_image(t->exportable, t->pendingEglImg);
+            t->pendingEglImg = nullptr;
+        }
+        if (t->currentEglImg) {
+            wpe_view_backend_exportable_fdo_egl_dispatch_release_exported_image(t->exportable, t->currentEglImg);
+            t->currentEglImg = nullptr;
+        }
+        g_object_unref(t->webView);
+        t->webView = nullptr;
+        t->wpeBackend = nullptr;
+        t->exportable = nullptr;
+        t->eglImgDirty = false;
+        t->texDirty = false;
+        t->needsFrameComplete = false;
+        t->loading = false;
+        t->hibernated = true;
+        std::fprintf(stderr, "[mem] Hibernated inactive tab #%d (%s)\n", t->id, t->url.c_str());
+    }
+
+    void hibernateInactiveTabs() {
+        int maxActive = (totalRamMb <= 1536) ? 1 : 2;
+        uint32_t now = SDL_GetTicks();
+        // Count live non-hibernated tabs
+        std::vector<WebTab*> bgLive;
+        for (int i = 0; i < static_cast<int>(tabs.size()); ++i) {
+            if (i == activeTabIdx) continue;
+            if (tabs[i]->webView && !tabs[i]->hibernated) {
+                bgLive.push_back(tabs[i]);
+            }
+        }
+        if (static_cast<int>(bgLive.size()) + 1 <= maxActive) return;
+        std::sort(bgLive.begin(), bgLive.end(), [](const WebTab* a, const WebTab* b) {
+            return a->lastActiveMs < b->lastActiveMs;
+        });
+        int toHibernate = static_cast<int>(bgLive.size()) + 1 - maxActive;
+        for (int i = 0; i < toHibernate; ++i) {
+            if (now - bgLive[i]->lastActiveMs >= 45000) {
+                hibernateTab(bgLive[i]);
+            }
+        }
+    }
+
+    void setCinemaMode(bool on) {
+        if (cinemaMode == on) return;
+        cinemaMode = on;
+        SetBottomBacklightPower(!on);
+        lastActivityMs = SDL_GetTicks();
+    }
+
+    void applyWebContextLang() {
+        if (!webContext) return;
+        const char* langsPt[] = {"pt-BR", "pt", "en-US", nullptr};
+        const char* langsEn[] = {"en-US", "en", nullptr};
+        webkit_web_context_set_preferred_languages(webContext, (lang == Lang::PtBr) ? langsPt : langsEn);
+    }
+
+    void applyVideoAspectToView(WebKitWebView* view) {
+        if (!view) return;
+        char js[256];
+        std::snprintf(
+            js, sizeof(js),
+            "window.__bananaAspectMode='%s';if(window.__bananaSetAspect)window.__bananaSetAspect('%s');",
+            VideoAspectCssKey(videoAspect), VideoAspectCssKey(videoAspect)
+        );
+        EvalJs(view, js);
+    }
+
+    void exitFullscreenNow() {
+        if (tabs.empty() || !currentTab()->webView) return;
+        WebTab* t = currentTab();
+        EvalJs(t->webView, "if(window.__bananaExitFs)window.__bananaExitFs();else{try{document.exitFullscreen();}catch(e){}try{document.webkitExitFullscreen();}catch(e){}}");
+        dispatchKeySym(0xff1b, 0);
+        isFullscreen = false;
+        webkit_web_view_set_zoom_level(t->webView, t->zoomPct / 100.0);
+    }
+
+    void toggleFullscreenNow() {
+        if (tabs.empty() || !currentTab()->webView) return;
+        if (isFullscreen) {
+            exitFullscreenNow();
+            return;
+        }
+        EvalJs(currentTab()->webView,
+            "(()=>{if(document.fullscreenElement||document.webkitFullscreenElement){"
+            "if(window.__bananaExitFs)window.__bananaExitFs();return;}"
+            "var btn=document.querySelector('button.fullscreen-icon, .ytp-fullscreen-button');"
+            "if(btn){btn.click();return;}"
+            "var el=document.querySelector('#player-container-id, #player, .html5-video-player, video');"
+            "if(el&&el.requestFullscreen)el.requestFullscreen();"
+            "else if(el&&el.webkitRequestFullscreen)el.webkitRequestFullscreen();})();"
+        );
+    }
+
+    void applyVideoAspectToAllTabs() {
+        for (WebTab* t : tabs) {
+            applyVideoAspectToView(t->webView);
+        }
+    }
+
+    void cycleVideoAspect() {
+        int next = (static_cast<int>(videoAspect) + 1) % 4;
+        videoAspect = static_cast<VideoAspect>(next);
+        saveSettings();
+        applyVideoAspectToAllTabs();
+        std::string prefix = (lang == Lang::PtBr) ? "Proporção: " : "Aspect: ";
+        showTopToast(prefix + VideoAspectLabel(videoAspect, lang));
+    }
+
+    void applySettingsToTab(WebTab* t) {
+        if (!t || !t->webView) return;
+        WebKitSettings* ws = webkit_web_view_get_settings(t->webView);
+        webkit_settings_set_user_agent(ws, mobileMode ? kMobileUserAgent : kDesktopUserAgent);
+        webkit_settings_set_enable_mediasource(ws, TRUE);
+        webkit_settings_set_enable_webaudio(ws, TRUE);
+        webkit_settings_set_enable_webgl(ws, TRUE);
+        webkit_settings_set_enable_media(ws, TRUE);
+        webkit_settings_set_enable_media_capabilities(ws, TRUE);
+        webkit_settings_set_enable_media_stream(ws, TRUE);
+        webkit_settings_set_enable_fullscreen(ws, TRUE);
+        webkit_settings_set_enable_smooth_scrolling(ws, FALSE);
+        webkit_settings_set_enable_write_console_messages_to_stdout(ws, TRUE);
+        webkit_web_view_set_zoom_level(t->webView, isFullscreen ? 1.0 : (t->zoomPct / 100.0));
+        applyVideoAspectToView(t->webView);
+    }
+
+    void applyAdBlockState() {
+        if (!contentManager) return;
+        webkit_user_content_manager_remove_all_filters(contentManager);
+        webkit_user_content_manager_remove_all_style_sheets(contentManager);
+        webkit_user_content_manager_remove_all_scripts(contentManager);
+
+        // Always keep ES2023/2024 polyfills + Fullscreen/Aspect UX helpers
+        if (polyfillScript) webkit_user_content_manager_add_script(contentManager, polyfillScript);
+        if (baseUxStyle) webkit_user_content_manager_add_style_sheet(contentManager, baseUxStyle);
+        if (baseUxScript) webkit_user_content_manager_add_script(contentManager, baseUxScript);
+
+        // Optional Lite Mode CSS (removes heavy blur/shadows/animations on Discord & heavy sites)
+        if (liteMode && liteModeStyle) {
+            webkit_user_content_manager_add_style_sheet(contentManager, liteModeStyle);
+        }
+
+        // Optional 4K Image Resolution Limiter (<= 800px)
+        if (limitImages && imageOptScript) {
+            webkit_user_content_manager_add_script(contentManager, imageOptScript);
+        }
+
+        // YouTube H.264 30fps quality cap (dramatically reduces CPU load on 640x480 screen)
+        if (videoQuality == VideoQuality::Cap480p && ytQualityScript480) {
+            webkit_user_content_manager_add_script(contentManager, ytQualityScript480);
+        } else if (videoQuality == VideoQuality::Cap360p && ytQualityScript360) {
+            webkit_user_content_manager_add_script(contentManager, ytQualityScript360);
+        }
+
+        if (adBlockEnabled) {
+            if (adBlockFilter) webkit_user_content_manager_add_filter(contentManager, adBlockFilter);
+            if (adBlockStyle) webkit_user_content_manager_add_style_sheet(contentManager, adBlockStyle);
+            if (adBlockScript) webkit_user_content_manager_add_script(contentManager, adBlockScript);
+        }
+    }
+
+    void applySettingsToAllTabs(bool reloadActive) {
+        applyWebContextLang();
+        for (WebTab* t : tabs) applySettingsToTab(t);
+        if (reloadActive && !tabs.empty()) {
+            webkit_web_view_reload(currentTab()->webView);
+        }
+    }
+
+    void runPageJs(const char* js) {
+        if (tabs.empty() || !currentTab()->webView) return;
+        EvalJs(currentTab()->webView, js);
+    }
+
+    void loadSettings() {
+        fs::create_directories(dataDir);
+        fs::create_directories(favDir);
+        std::ifstream f(dataDir + "/settings.ini");
+        std::string line;
+        bool hasThemeKey = false;
+        while (std::getline(f, line)) {
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            auto eq = line.find('=');
+            if (eq == std::string::npos) continue;
+            std::string k = line.substr(0, eq);
+            std::string v = line.substr(eq + 1);
+            if (k == "lang") lang = (v == "en") ? Lang::En : Lang::PtBr;
+            else if (k == "theme") {
+                hasThemeKey = true;
+                int tv = std::clamp(std::atoi(v.c_str()), 0, 2);
+                theme = static_cast<ThemeMode>(tv);
+            } else if (k == "dark" && !hasThemeKey) {
+                theme = (v == "0") ? ThemeMode::ZenLight : ThemeMode::ZenDark;
+            } else if (k == "accent") {
+                accentIdx = std::clamp(std::atoi(v.c_str()), 0, kAccentCount - 1);
+            } else if (k == "mobile") mobileMode = (v != "0");
+            else if (k == "adblock") adBlockEnabled = (v != "0");
+            else if (k == "zoom") defaultZoomPct = std::clamp(std::atoi(v.c_str()), 60, 180);
+            else if (k == "search") {
+                searchEngine = static_cast<SearchEngine>(std::clamp(std::atoi(v.c_str()), 0, 3));
+            } else if (k == "aspect") {
+                videoAspect = static_cast<VideoAspect>(std::clamp(std::atoi(v.c_str()), 0, 3));
+            } else if (k == "vqual") {
+                videoQuality = static_cast<VideoQuality>(std::clamp(std::atoi(v.c_str()), 0, 2));
+            } else if (k == "lite") {
+                liteMode = (v != "0");
+            } else if (k == "glass") {
+                glassButtons = (v != "0");
+            } else if (k == "imgopt") {
+                limitImages = (v != "0");
+            }
+        }
+    }
+
+    void saveSettings() {
+        fs::create_directories(dataDir);
+        std::ofstream f(dataDir + "/settings.ini", std::ios::trunc);
+        f << "lang=" << (lang == Lang::En ? "en" : "pt") << "\n";
+        f << "theme=" << static_cast<int>(theme) << "\n";
+        f << "dark=" << (isDarkUi() ? "1" : "0") << "\n";
+        f << "accent=" << accentIdx << "\n";
+        f << "mobile=" << (mobileMode ? "1" : "0") << "\n";
+        f << "adblock=" << (adBlockEnabled ? "1" : "0") << "\n";
+        f << "zoom=" << defaultZoomPct << "\n";
+        f << "search=" << static_cast<int>(searchEngine) << "\n";
+        f << "aspect=" << static_cast<int>(videoAspect) << "\n";
+        f << "vqual=" << static_cast<int>(videoQuality) << "\n";
+        f << "lite=" << (liteMode ? "1" : "0") << "\n";
+        f << "glass=" << (glassButtons ? "1" : "0") << "\n";
+        f << "imgopt=" << (limitImages ? "1" : "0") << "\n";
+    }
+
+    void loadBookmarks() {
+        bookmarks.clear();
+        std::ifstream f(dataDir + "/bookmarks.txt");
+        std::string line;
+        while (std::getline(f, line)) {
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            auto tab = line.find('\t');
+            if (tab == std::string::npos) continue;
+            std::string title = line.substr(0, tab);
+            std::string url = line.substr(tab + 1);
+            if (!url.empty()) bookmarks.push_back({title, url});
+        }
+        if (bookmarks.empty()) {
+            bookmarks = {
+                {"DuckDuckGo Lite",   "https://lite.duckduckgo.com"},
+                {"YouTube Mobile",    "https://m.youtube.com"},
+                {"Wikipedia",         "https://pt.m.wikipedia.org"},
+                {"Telegram Web K",    "https://web.telegram.org/k/"},
+                {"BananaLinux",       "https://github.com/JorreFog/BananaLinux"},
+                {"RetroAchievements", "https://retroachievements.org"}
+            };
+            saveBookmarks();
+        }
+        for (const auto& b : bookmarks) preloadFaviconFromDisk(b.url);
+    }
+
+    void saveBookmarks() {
+        fs::create_directories(dataDir);
+        std::ofstream f(dataDir + "/bookmarks.txt", std::ios::trunc);
+        for (const auto& b : bookmarks) {
+            std::string cleanTitle = b.title;
+            for (char& c : cleanTitle) if (c == '\t' || c == '\n' || c == '\r') c = ' ';
+            f << cleanTitle << "\t" << b.url << "\n";
+        }
+    }
+
+    void loadHistory() {
+        history.clear();
+        std::ifstream f(dataDir + "/history.txt");
+        std::string line;
+        while (std::getline(f, line)) {
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            auto tab = line.find('\t');
+            if (tab == std::string::npos) continue;
+            std::string title = line.substr(0, tab);
+            std::string url = line.substr(tab + 1);
+            if (!url.empty()) history.push_back({title, url});
+        }
+        for (const auto& h : history) preloadFaviconFromDisk(h.url);
+    }
+
+    void recordHistory(const std::string& title, const std::string& url) {
+        if (url.empty() || url == "about:blank") return;
+        history.erase(std::remove_if(history.begin(), history.end(),
+                      [&](const Bookmark& b) { return b.url == url; }), history.end());
+        std::string t = title.empty() ? ExtractDomain(url) : title;
+        history.insert(history.begin(), {t, url});
+        if (history.size() > 40) history.resize(40);
+        fs::create_directories(dataDir);
+        std::ofstream f(dataDir + "/history.txt", std::ios::trunc);
+        for (const auto& h : history) {
+            std::string ct = h.title;
+            for (char& c : ct) if (c == '\t' || c == '\n' || c == '\r') c = ' ';
+            f << ct << "\t" << h.url << "\n";
+        }
+    }
+
+    void saveSession() {
+        if (tabs.empty()) return;
+        fs::create_directories(dataDir);
+        std::ofstream f(dataDir + "/session.txt", std::ios::trunc);
+        f << "active=" << activeTabIdx << "\n";
+        for (const WebTab* t : tabs) {
+            if (!t->url.empty()) f << t->url << "\n";
+        }
+    }
+
+    void restoreSessionOrDefault() {
+        std::ifstream f(dataDir + "/session.txt");
+        std::string line;
+        int savedActive = 0;
+        std::vector<std::string> urls;
+        while (std::getline(f, line)) {
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            if (line.rfind("active=", 0) == 0) {
+                savedActive = std::atoi(line.c_str() + 7);
+            } else if (line.rfind("http://", 0) == 0 || line.rfind("https://", 0) == 0) {
+                urls.push_back(line);
+            }
+        }
+        if (urls.empty()) {
+            newTab(SearchEngineHome(searchEngine));
+            return;
+        }
+        for (const auto& u : urls) newTab(u, false);
+        activeTabIdx = std::clamp(savedActive, 0, static_cast<int>(tabs.size()) - 1);
+        syncUrlBuf();
+        updateTabActivityStates();
+    }
+
+    void preloadFaviconFromDisk(const std::string& url) {
+        std::string dom = ExtractDomain(url);
+        if (dom.empty()) return;
+        auto& entry = favicons[dom];
+        if (entry.texId != 0 || entry.readyToUpload) return;
+
+        std::string path = favDir + "/" + SanitizeFilename(dom) + ".rgba";
+        std::ifstream f(path, std::ios::binary);
+        if (!f) return;
+        std::vector<uint8_t> buf(kFavSize * kFavSize * 4);
+        if (f.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(buf.size()))) {
+            entry.rgba = std::move(buf);
+            entry.readyToUpload = true;
+            entry.requested = true;
+        }
+    }
+
+    void requestFavicon(const std::string& pageUrl) {
+        if (!soupSession) return;
+        std::string dom = ExtractDomain(pageUrl);
+        if (dom.empty()) return;
+        preloadFaviconFromDisk(pageUrl);
+        auto& entry = favicons[dom];
+        if (entry.requested || entry.texId != 0 || entry.readyToUpload) return;
+        entry.requested = true;
+
+        std::string favUrl = "https://" + dom + "/favicon.ico";
+
+        SoupMessage* msg = soup_message_new("GET", favUrl.c_str());
+        if (!msg) return;
+        auto* ctx = new FaviconFetchCtx{this, dom};
+        soup_session_send_and_read_async(soupSession, msg, G_PRIORITY_LOW, nullptr, OnFaviconFetched, ctx);
+        g_object_unref(msg);
+    }
+
+    void uploadPendingFavicons() {
+        if (!hasGl) return;
+        for (auto& kv : favicons) {
+            auto& e = kv.second;
+            if (!e.readyToUpload || e.rgba.size() != kFavSize * kFavSize * 4) continue;
+            if (e.texId == 0) {
+                glGenTextures(1, &e.texId);
+                glBindTexture(GL_TEXTURE_2D, e.texId);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+                glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, kFavSize, kFavSize, 0, GL_RGBA, GL_UNSIGNED_BYTE, e.rgba.data());
+                glBindTexture(GL_TEXTURE_2D, 0);
+            }
+            e.readyToUpload = false;
+        }
+    }
+
+    void navigate(const std::string& rawUrl) {
+        if (rawUrl.empty()) return;
+        std::string url = rawUrl;
+        if (url.rfind("http://", 0) != 0 && url.rfind("https://", 0) != 0) {
+            if (url.find('.') == std::string::npos || url.find(' ') != std::string::npos) {
+                std::string q;
+                for (unsigned char c : url) {
+                    if (std::isalnum(c) || c == '-' || c == '_' || c == '.') q.push_back(static_cast<char>(c));
+                    else if (c == ' ') q.push_back('+');
+                    else {
+                        char hex[4];
+                        std::snprintf(hex, sizeof(hex), "%%%02X", c);
+                        q += hex;
+                    }
+                }
+                url = SearchEngineQueryUrl(searchEngine, q);
+            } else {
+                url = "https://" + url;
+            }
+        }
+        WebTab* t = currentTab();
+        if (t->hibernated || !t->webView) wakeTab(t);
+        t->url = url;
+        t->loading = true;
+        t->loadFinished = false;
+        t->loadProgress = 0.08;
+        scrollVelX = 0.0f;
+        scrollVelY = 0.0f;
+        webkit_web_view_load_uri(t->webView, url.c_str());
+        syncUrlBuf();
+        saveSession();
+    }
+
+    void wakeTab(WebTab* t) {
+        if (!t || t->webView) return;
+        t->hibernated = false;
+        t->loading = true;
+        t->loadFinished = false;
+        t->loadProgress = 0.08;
+        t->lastActiveMs = SDL_GetTicks();
+
+        if (useEgl) {
+            t->exportable = wpe_view_backend_exportable_fdo_egl_create(
+                &kFdoEglClient, t, static_cast<uint32_t>(g_panelW), static_cast<uint32_t>(g_panelH));
+        } else {
+            t->exportable = wpe_view_backend_exportable_fdo_create(
+                &kFdoClient, t, static_cast<uint32_t>(g_panelW), static_cast<uint32_t>(g_panelH));
+        }
+        t->wpeBackend = wpe_view_backend_exportable_fdo_get_view_backend(t->exportable);
+
+        WebKitWebViewBackend* wkBackend = webkit_web_view_backend_new(
+            t->wpeBackend,
+            reinterpret_cast<GDestroyNotify>(wpe_view_backend_exportable_fdo_destroy),
+            t->exportable
+        );
+        t->webView = WEBKIT_WEB_VIEW(g_object_new(
+            WEBKIT_TYPE_WEB_VIEW,
+            "backend", wkBackend,
+            "web-context", webContext,
+            "network-session", networkSession,
+            "user-content-manager", contentManager,
+            nullptr
+        ));
+        applySettingsToTab(t);
+
+        g_signal_connect(t->webView, "notify::uri", G_CALLBACK(OnUriChanged), this);
+        g_signal_connect(t->webView, "notify::title", G_CALLBACK(OnTitleChanged), this);
+        g_signal_connect(t->webView, "notify::estimated-load-progress", G_CALLBACK(OnProgressChanged), this);
+        g_signal_connect(t->webView, "load-changed", G_CALLBACK(OnLoadChanged), this);
+        g_signal_connect(t->webView, "load-failed", G_CALLBACK(OnLoadFailed), this);
+        g_signal_connect(t->webView, "web-process-terminated", G_CALLBACK(OnWebProcessTerminated), this);
+        g_signal_connect(t->webView, "enter-fullscreen", G_CALLBACK(+[](WebKitWebView* view, gpointer ud) -> gboolean {
+            auto* a = static_cast<AppState*>(ud);
+            a->isFullscreen = true;
+            webkit_web_view_set_zoom_level(view, 1.0);
+            EvalJs(view, "if(window.__bananaSetFs)window.__bananaSetFs(true);else document.documentElement.classList.add('banana-fs-active');");
+            a->applyVideoAspectToView(view);
+            return FALSE;
+        }), this);
+        g_signal_connect(t->webView, "leave-fullscreen", G_CALLBACK(+[](WebKitWebView* view, gpointer ud) -> gboolean {
+            auto* a = static_cast<AppState*>(ud);
+            a->isFullscreen = false;
+            EvalJs(view, "if(window.__bananaSetFs)window.__bananaSetFs(false);else document.documentElement.classList.remove('banana-fs-active');");
+            for (WebTab* wt : a->tabs) {
+                if (wt->webView == view) {
+                    webkit_web_view_set_zoom_level(view, wt->zoomPct / 100.0);
+                    break;
+                }
+            }
+            return FALSE;
+        }), this);
+
+        webkit_web_view_load_uri(t->webView, t->url.c_str());
+    }
+
+    WebTab* newTab(const std::string& url = "", bool persist = true) {
+        std::string targetUrl = url.empty() ? SearchEngineHome(searchEngine) : url;
+        auto* t = new WebTab();
+        t->id = nextTabId++;
+        t->url = targetUrl;
+        t->title = S(lang).newTab;
+        t->zoomPct = defaultZoomPct;
+        t->lastActiveMs = SDL_GetTicks();
+        t->rgbaBuf.assign(static_cast<size_t>(g_panelW) * g_panelH, 0xFFFFFFFFu);
+
+        if (hasGl) {
+            GLenum fmt = g_hasBgraExt ? GL_BGRA_EXT : GL_RGBA;
+            glGenTextures(1, &t->texId);
+            glBindTexture(GL_TEXTURE_2D, t->texId);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+            glTexImage2D(GL_TEXTURE_2D, 0, fmt, g_panelW, g_panelH, 0, fmt, GL_UNSIGNED_BYTE, t->rgbaBuf.data());
+            glBindTexture(GL_TEXTURE_2D, 0);
+        }
+
+        wakeTab(t);
+
+        tabs.push_back(t);
+        activeTabIdx = static_cast<int>(tabs.size()) - 1;
+        syncUrlBuf();
+        updateTabActivityStates();
+        if (persist) saveSession();
+        return t;
+    }
+
+    void closeTab(int idx) {
+        if (tabs.size() <= 1) return;
+        WebTab* t = tabs[idx];
+        tabs.erase(tabs.begin() + idx);
+        if (t->pendingEglImg) {
+            wpe_view_backend_exportable_fdo_egl_dispatch_release_exported_image(t->exportable, t->pendingEglImg);
+            t->pendingEglImg = nullptr;
+        }
+        if (t->currentEglImg) {
+            wpe_view_backend_exportable_fdo_egl_dispatch_release_exported_image(t->exportable, t->currentEglImg);
+            t->currentEglImg = nullptr;
+        }
+        if (t->webView) g_object_unref(t->webView);
+        if (t->texId) glDeleteTextures(1, &t->texId);
+        delete t;
+
+        if (activeTabIdx >= static_cast<int>(tabs.size())) {
+            activeTabIdx = static_cast<int>(tabs.size()) - 1;
+        }
+        syncUrlBuf();
+        updateTabActivityStates();
+        saveSession();
+    }
+
+    void dispatchSmoothScroll(double dx, double dy, int ix = -1, int iy = -1) {
+        if (tabs.empty()) return;
+        WebTab* t = currentTab();
+        if (!t->wpeBackend) return;
+        if (ix < 0) ix = g_panelW / 2;
+        if (iy < 0) iy = g_panelH / 2;
+        struct wpe_input_axis_2d_event scroll{};
+        scroll.base.type = static_cast<enum wpe_input_axis_event_type>(
+            wpe_input_axis_event_type_motion_smooth | wpe_input_axis_event_type_mask_2d
+        );
+        scroll.base.time = SDL_GetTicks();
+        scroll.base.x = ix;
+        scroll.base.y = iy;
+        scroll.x_axis = dx;
+        scroll.y_axis = dy;
+        wpe_view_backend_dispatch_axis_event(t->wpeBackend, &scroll.base);
+    }
+
+    void dispatchKeySym(uint32_t keySym, uint32_t hwCode = 0) {
+        if (tabs.empty()) return;
+        WebTab* t = currentTab();
+        if (!t->wpeBackend) return;
+        uint32_t ms = SDL_GetTicks();
+        struct wpe_input_keyboard_event down = { ms, keySym, hwCode, true, 0 };
+        struct wpe_input_keyboard_event up   = { ms + 10, keySym, hwCode, false, 0 };
+        wpe_view_backend_dispatch_keyboard_event(t->wpeBackend, &down);
+        wpe_view_backend_dispatch_keyboard_event(t->wpeBackend, &up);
+    }
+
+    void sendUtf8ToPage(const std::string& utf8) {
+        for (uint32_t cp : DecodeUtf8Codepoints(utf8)) {
+            uint32_t ks = wpe_unicode_to_key_code(cp);
+            if (ks == 0) ks = cp;
+            dispatchKeySym(ks, cp);
+        }
+    }
+
+    void queueZoomChange(int newPct) {
+        WebTab* t = currentTab();
+        t->zoomPct = std::clamp(newPct, 60, 180);
+        t->zoomDirty = true;
+        t->zoomApplyAtMs = SDL_GetTicks() + 200; // 200ms debounce avoids stacked reflow freezes
+        defaultZoomPct = t->zoomPct;
+        saveSettings();
+    }
+};
+
+static void MarkUserActivity(AppState& app) {
+    app.lastActivityMs = SDL_GetTicks();
+}
+
+static bool WakeCinemaModeIfActive(AppState& app, bool down) {
+    if (app.cinemaMode) {
+        if (down) {
+            app.setCinemaMode(false);
+            app.cinemaWakeSwallow = true;
+        }
+        return true;
+    }
+    if (app.cinemaWakeSwallow) {
+        if (!down) app.cinemaWakeSwallow = false;
+        return true;
+    }
+    return false;
+}
+
+static void DispatchTopTouch(AppState& app, float x, float y, bool down, bool prevDown) {
+    if (app.tabs.empty()) return;
+    WebTab* t = app.currentTab();
+    if (!t->wpeBackend) return;
+    uint32_t ms = SDL_GetTicks();
+    int32_t ix = static_cast<int32_t>(std::clamp(x, 0.0f, static_cast<float>(g_panelW - 1)));
+    int32_t iy = static_cast<int32_t>(std::clamp(y, 0.0f, static_cast<float>(g_panelH - 1)));
+
+    if (down && !prevDown) {
+        // Touching immediately halts any ongoing kinetic momentum scroll
+        bool wasGliding = (std::hypot(app.scrollVelX, app.scrollVelY) > 2.5f);
+        app.scrollVelX = 0.0f;
+        app.scrollVelY = 0.0f;
+
+        if (ms - app.lastTopTapUpMs < 150 && !wasGliding) {
+            app.topTouchActive = false;
+            return;
+        }
+        app.topTouchActive = true;
+        app.topStartX = x;
+        app.topStartY = y;
+        app.topLastX = x;
+        app.topLastY = y;
+        app.topDragging = wasGliding; // tapping to stop a fast fling doesn't accidentally click a link
+        app.typeToPage = true;
+        // NOTE: Do NOT dispatch mouse pointer motion on finger-down!
+        // Sending mouse hover before tap made m.youtube.com show controls on down and immediately hide them on tap-up!
+    } else if (down && prevDown) {
+        if (!app.topTouchActive) return;
+        float dx = x - app.topLastX;
+        float dy = y - app.topLastY;
+        // 18px Euclidean deadzone prevents thumb wobble during taps from cancelling clicks!
+        float dist = std::hypot(x - app.topStartX, y - app.topStartY);
+        if (!app.topDragging && dist > Sx(18.0f)) {
+            app.topDragging = true;
+        }
+        if (app.topDragging && (std::abs(dx) >= 0.8f || std::abs(dy) >= 0.8f)) {
+            double sx = static_cast<double>(dx) * 1.45;
+            double sy = static_cast<double>(dy) * 1.45;
+            app.dispatchSmoothScroll(sx, sy, ix, iy);
+            app.scrollVelX = app.scrollVelX * 0.45f + static_cast<float>(sx) * 0.55f;
+            app.scrollVelY = app.scrollVelY * 0.45f + static_cast<float>(sy) * 0.55f;
+            app.topLastX = x;
+            app.topLastY = y;
+        }
+    } else if (!down && prevDown) {
+        if (!app.topTouchActive) return;
+        app.topTouchActive = false;
+        if (!app.topDragging) {
+            app.lastTopTapUpMs = ms;
+            app.scrollVelX = 0.0f;
+            app.scrollVelY = 0.0f;
+            // Dispatch tap at the EXACT initial aim point (topStartX/Y), not the drifted lift point!
+            int32_t tapX = static_cast<int32_t>(std::clamp(app.topStartX, 0.0f, static_cast<float>(g_panelW - 1)));
+            int32_t tapY = static_cast<int32_t>(std::clamp(app.topStartY, 0.0f, static_cast<float>(g_panelH - 1)));
+            struct wpe_input_touch_event_raw ptDown = { wpe_input_touch_event_type_down, ms, 0, tapX, tapY };
+            struct wpe_input_touch_event evDown = { &ptDown, 1, wpe_input_touch_event_type_down, 0, ms, 0 };
+            struct wpe_input_touch_event_raw ptUp = { wpe_input_touch_event_type_up, ms + 16, 0, tapX, tapY };
+            struct wpe_input_touch_event evUp = { &ptUp, 1, wpe_input_touch_event_type_up, 0, ms + 16, 0 };
+            wpe_view_backend_dispatch_touch_event(t->wpeBackend, &evDown);
+            wpe_view_backend_dispatch_touch_event(t->wpeBackend, &evUp);
+        } else {
+            app.scrollVelX = std::clamp(app.scrollVelX * 1.25f, -55.0f, 55.0f);
+            app.scrollVelY = std::clamp(app.scrollVelY * 1.25f, -65.0f, 65.0f);
+        }
+        app.topDragging = false;
+    }
+}
+
+static void OnFaviconFetched(GObject* source, GAsyncResult* res, gpointer userData) {
+    auto* ctx = static_cast<FaviconFetchCtx*>(userData);
+    GError* err = nullptr;
+    GBytes* bytes = soup_session_send_and_read_finish(SOUP_SESSION(source), res, &err);
+    if (bytes) {
+        gsize len = 0;
+        const auto* data = static_cast<const guchar*>(g_bytes_get_data(bytes, &len));
+        if (data && len > 0 && len < 2 * 1024 * 1024) {
+            GdkPixbufLoader* loader = gdk_pixbuf_loader_new();
+            GError* perr = nullptr;
+            if (gdk_pixbuf_loader_write(loader, data, len, &perr) &&
+                gdk_pixbuf_loader_close(loader, &perr)) {
+                GdkPixbuf* raw = gdk_pixbuf_loader_get_pixbuf(loader);
+                if (raw) {
+                    GdkPixbuf* scaled = gdk_pixbuf_scale_simple(raw, kFavSize, kFavSize, GDK_INTERP_BILINEAR);
+                    GdkPixbuf* rgbaPb = gdk_pixbuf_get_has_alpha(scaled)
+                                            ? static_cast<GdkPixbuf*>(g_object_ref(scaled))
+                                            : gdk_pixbuf_add_alpha(scaled, FALSE, 0, 0, 0);
+                    int stride = gdk_pixbuf_get_rowstride(rgbaPb);
+                    const guchar* px = gdk_pixbuf_get_pixels(rgbaPb);
+                    std::vector<uint8_t> out(kFavSize * kFavSize * 4);
+                    for (int y = 0; y < kFavSize; ++y) {
+                        std::memcpy(&out[y * kFavSize * 4], px + y * stride, kFavSize * 4);
+                    }
+                    std::string path = ctx->app->favDir + "/" + SanitizeFilename(ctx->domain) + ".rgba";
+                    std::ofstream f(path, std::ios::binary | std::ios::trunc);
+                    if (f) f.write(reinterpret_cast<const char*>(out.data()), static_cast<std::streamsize>(out.size()));
+
+                    auto& entry = ctx->app->favicons[ctx->domain];
+                    entry.rgba = std::move(out);
+                    entry.readyToUpload = true;
+                    MarkUserActivity(*ctx->app);
+
+                    g_object_unref(rgbaPb);
+                    g_object_unref(scaled);
+                }
+            }
+            if (perr) g_error_free(perr);
+            g_object_unref(loader);
+        }
+        g_bytes_unref(bytes);
+    }
+    if (err) g_error_free(err);
+    delete ctx;
+}
+
+static void OnDownloadStarted(WebKitNetworkSession*, WebKitDownload* download, gpointer userData) {
+    auto* app = static_cast<AppState*>(userData);
+    auto* item = new DownloadItem();
+    item->filename = "download.bin";
+    app->downloads.insert(app->downloads.begin(), item);
+    if (app->downloads.size() > 25) {
+        delete app->downloads.back();
+        app->downloads.pop_back();
+    }
+
+    using DlPair = std::pair<AppState*, DownloadItem*>;
+    auto* dlPair = new DlPair(app, item);
+    auto onDecideDest = +[](WebKitDownload* dl, gchar* suggested, gpointer ud) -> gboolean {
+        auto* pair = static_cast<DlPair*>(ud);
+        std::string fname = (suggested && suggested[0]) ? SanitizeFilename(suggested) : "download.bin";
+        fs::create_directories(pair->first->downloadDir);
+        std::string fullPath = pair->first->downloadDir + "/" + fname;
+        pair->second->filename = fname;
+        pair->second->destination = fullPath;
+        webkit_download_set_destination(dl, fullPath.c_str());
+        std::fprintf(stderr, "[download] Saving to %s\n", fullPath.c_str());
+        return TRUE;
+    };
+    g_signal_connect(download, "decide-destination", G_CALLBACK(onDecideDest), dlPair);
+
+    g_signal_connect(download, "notify::estimated-progress",
+        G_CALLBACK(+[](WebKitDownload* dl, GParamSpec*, gpointer ud) {
+            static_cast<DownloadItem*>(ud)->progress = webkit_download_get_estimated_progress(dl);
+        }), item);
+
+    g_signal_connect(download, "finished",
+        G_CALLBACK(+[](WebKitDownload*, gpointer ud) {
+            auto* it = static_cast<DownloadItem*>(ud);
+            it->progress = 1.0;
+            it->finished = true;
+        }), item);
+
+    g_signal_connect(download, "failed",
+        G_CALLBACK(+[](WebKitDownload*, GError* err, gpointer ud) {
+            auto* it = static_cast<DownloadItem*>(ud);
+            it->failed = true;
+            std::fprintf(stderr, "[download] Failed: %s\n", err ? err->message : "unknown");
+        }), item);
+}
+
+static WebTab* FindTabByView(AppState* app, WebKitWebView* view) {
+    for (WebTab* t : app->tabs) {
+        if (t->webView == view) return t;
+    }
+    return nullptr;
+}
+
+static void OnUriChanged(WebKitWebView* view, GParamSpec*, gpointer userData) {
+    auto* app = static_cast<AppState*>(userData);
+    WebTab* t = FindTabByView(app, view);
+    if (!t) return;
+    const gchar* uri = webkit_web_view_get_uri(view);
+    if (uri) {
+        t->url = uri;
+        if (t == app->currentTab()) app->syncUrlBuf();
+        app->saveSession();
+    }
+}
+
+static void OnTitleChanged(WebKitWebView* view, GParamSpec*, gpointer userData) {
+    auto* app = static_cast<AppState*>(userData);
+    WebTab* t = FindTabByView(app, view);
+    if (!t) return;
+    const gchar* title = webkit_web_view_get_title(view);
+    if (title && title[0] != '\0') t->title = title;
+}
+
+static void OnProgressChanged(WebKitWebView* view, GParamSpec*, gpointer userData) {
+    auto* app = static_cast<AppState*>(userData);
+    WebTab* t = FindTabByView(app, view);
+    if (!t) return;
+    t->loadProgress = webkit_web_view_get_estimated_load_progress(view);
+    MarkUserActivity(*app);
+}
+
+static void OnLoadFailed(WebKitWebView*, WebKitLoadEvent, gchar* failingUri, GError* error, gpointer) {
+    std::fprintf(stderr, "[wpe] Load failed for %s: %s\n",
+                 failingUri ? failingUri : "(null)",
+                 error ? error->message : "(unknown)");
+}
+
+static void OnWebProcessTerminated(WebKitWebView* view, WebKitWebProcessTerminationReason reason, gpointer) {
+    std::fprintf(stderr, "[wpe] WebProcess terminated! reason=%d — reloading cleanly.\n", static_cast<int>(reason));
+    webkit_web_view_reload(view);
+}
+
+static void OnLoadChanged(WebKitWebView* view, WebKitLoadEvent event, gpointer userData) {
+    auto* app = static_cast<AppState*>(userData);
+    WebTab* t = FindTabByView(app, view);
+    if (!t) return;
+    t->loading = (event != WEBKIT_LOAD_FINISHED);
+    if (event == WEBKIT_LOAD_COMMITTED || event == WEBKIT_LOAD_FINISHED) {
+        app->applyVideoAspectToView(view);
+    }
+    if (event == WEBKIT_LOAD_FINISHED) {
+        t->loadFinished = true;
+        t->loadProgress = 1.0;
+        app->requestFavicon(t->url);
+        app->recordHistory(t->title, t->url);
+    }
+    MarkUserActivity(*app);
+    std::fprintf(stderr, "[wpe] Load event %d for %s\n", static_cast<int>(event), t->url.c_str());
+}
+
+// -------------------- ZEN THEME & CUSTOM WIDGETS --------------------
+void ApplyBananaTheme(ThemeMode theme, int accentIdx) {
+    accentIdx = std::clamp(accentIdx, 0, kAccentCount - 1);
+    const ImVec4& accent = kAccents[accentIdx].color;
+
+    ImGuiStyle& style = ImGui::GetStyle();
+    style.WindowRounding = 0.0f;
+    style.ChildRounding = Sx(11.0f);
+    style.FrameRounding = Sx(9.0f);
+    style.GrabRounding = Sx(8.0f);
+    style.ScrollbarRounding = Sx(8.0f);
+    style.ScrollbarSize = Sx(7.0f);
+    style.WindowBorderSize = 0.0f;
+    style.ChildBorderSize = 1.0f;
+    style.FrameBorderSize = 1.0f;
+    style.WindowPadding = ImVec2(Sx(9.0f), Sx(8.0f));
+    style.ItemSpacing = ImVec2(Sx(6.0f), Sx(6.0f));
+    style.FramePadding = ImVec2(Sx(9.0f), Sx(6.0f));
+
+    ImVec4* c = style.Colors;
+    if (theme == ThemeMode::ZenDark) {
+        // Deep neutral charcoal grays inspired by Zen Browser (zero blue tint!)
+        c[ImGuiCol_WindowBg]         = ImVec4(0.082f, 0.082f, 0.090f, 1.00f); // #151517
+        c[ImGuiCol_ChildBg]          = ImVec4(0.114f, 0.114f, 0.125f, 1.00f); // #1d1d20
+        c[ImGuiCol_FrameBg]          = ImVec4(0.063f, 0.063f, 0.071f, 1.00f); // #101012
+        c[ImGuiCol_FrameBgHovered]   = ImVec4(0.135f, 0.135f, 0.148f, 1.00f);
+        c[ImGuiCol_FrameBgActive]    = ImVec4(0.165f, 0.165f, 0.180f, 1.00f);
+        c[ImGuiCol_Button]           = ImVec4(0.160f, 0.160f, 0.174f, 1.00f); // #29292c
+        c[ImGuiCol_ButtonHovered]    = ImVec4(0.215f, 0.215f, 0.232f, 1.00f);
+        c[ImGuiCol_ButtonActive]     = accent;
+        c[ImGuiCol_Border]           = ImVec4(1.00f, 1.00f, 1.00f, 0.105f);   // crisp subtle Zen glass border
+        c[ImGuiCol_Text]             = ImVec4(0.945f, 0.945f, 0.955f, 1.00f);
+        c[ImGuiCol_TextDisabled]     = ImVec4(0.56f, 0.56f, 0.60f, 1.00f);
+        c[ImGuiCol_Separator]        = ImVec4(1.00f, 1.00f, 1.00f, 0.09f);
+        c[ImGuiCol_ScrollbarBg]      = ImVec4(0.0f, 0.0f, 0.0f, 0.0f);
+        c[ImGuiCol_ScrollbarGrab]    = ImVec4(1.0f, 1.0f, 1.0f, 0.22f);
+        c[ImGuiCol_ScrollbarGrabHovered] = ImVec4(1.0f, 1.0f, 1.0f, 0.36f);
+        c[ImGuiCol_ScrollbarGrabActive]  = accent;
+        c[ImGuiCol_PlotHistogram]    = accent;
+    } else if (theme == ThemeMode::PureBlack) {
+        // Pure OLED black for night/cinema viewing
+        c[ImGuiCol_WindowBg]         = ImVec4(0.000f, 0.000f, 0.000f, 1.00f);
+        c[ImGuiCol_ChildBg]          = ImVec4(0.047f, 0.047f, 0.055f, 1.00f);
+        c[ImGuiCol_FrameBg]          = ImVec4(0.025f, 0.025f, 0.032f, 1.00f);
+        c[ImGuiCol_FrameBgHovered]   = ImVec4(0.085f, 0.085f, 0.095f, 1.00f);
+        c[ImGuiCol_FrameBgActive]    = ImVec4(0.115f, 0.115f, 0.130f, 1.00f);
+        c[ImGuiCol_Button]           = ImVec4(0.098f, 0.098f, 0.110f, 1.00f);
+        c[ImGuiCol_ButtonHovered]    = ImVec4(0.155f, 0.155f, 0.172f, 1.00f);
+        c[ImGuiCol_ButtonActive]     = accent;
+        c[ImGuiCol_Border]           = ImVec4(1.00f, 1.00f, 1.00f, 0.125f);
+        c[ImGuiCol_Text]             = ImVec4(0.95f, 0.95f, 0.96f, 1.00f);
+        c[ImGuiCol_TextDisabled]     = ImVec4(0.52f, 0.52f, 0.57f, 1.00f);
+        c[ImGuiCol_Separator]        = ImVec4(1.00f, 1.00f, 1.00f, 0.10f);
+        c[ImGuiCol_ScrollbarBg]      = ImVec4(0.0f, 0.0f, 0.0f, 0.0f);
+        c[ImGuiCol_ScrollbarGrab]    = ImVec4(1.0f, 1.0f, 1.0f, 0.22f);
+        c[ImGuiCol_ScrollbarGrabHovered] = ImVec4(1.0f, 1.0f, 1.0f, 0.36f);
+        c[ImGuiCol_ScrollbarGrabActive]  = accent;
+        c[ImGuiCol_PlotHistogram]    = accent;
+    } else {
+        // Zen Light
+        c[ImGuiCol_WindowBg]         = ImVec4(0.945f, 0.945f, 0.958f, 1.00f);
+        c[ImGuiCol_ChildBg]          = ImVec4(0.905f, 0.905f, 0.922f, 1.00f);
+        c[ImGuiCol_FrameBg]          = ImVec4(1.000f, 1.000f, 1.000f, 1.00f);
+        c[ImGuiCol_FrameBgHovered]   = ImVec4(0.965f, 0.965f, 0.978f, 1.00f);
+        c[ImGuiCol_FrameBgActive]    = ImVec4(0.940f, 0.940f, 0.960f, 1.00f);
+        c[ImGuiCol_Button]           = ImVec4(1.000f, 1.000f, 1.000f, 1.00f);
+        c[ImGuiCol_ButtonHovered]    = ImVec4(0.930f, 0.932f, 0.950f, 1.00f);
+        c[ImGuiCol_ButtonActive]     = accent;
+        c[ImGuiCol_Border]           = ImVec4(0.00f, 0.00f, 0.00f, 0.12f);
+        c[ImGuiCol_Text]             = ImVec4(0.09f, 0.09f, 0.11f, 1.00f);
+        c[ImGuiCol_TextDisabled]     = ImVec4(0.42f, 0.42f, 0.47f, 1.00f);
+        c[ImGuiCol_Separator]        = ImVec4(0.00f, 0.00f, 0.00f, 0.09f);
+        c[ImGuiCol_ScrollbarBg]      = ImVec4(0.0f, 0.0f, 0.0f, 0.0f);
+        c[ImGuiCol_ScrollbarGrab]    = ImVec4(0.0f, 0.0f, 0.0f, 0.22f);
+        c[ImGuiCol_ScrollbarGrabHovered] = ImVec4(0.0f, 0.0f, 0.0f, 0.36f);
+        c[ImGuiCol_ScrollbarGrabActive]  = accent;
+        c[ImGuiCol_PlotHistogram]    = accent;
+    }
+}
+
+bool DrawZenToggle(const char* id, bool* v, const ImVec4& accent, bool isDark) {
+    float h = Sx(24.0f);
+    float w = Sx(44.0f);
+    float radius = h * 0.5f;
+    ImVec2 p = ImGui::GetCursorScreenPos();
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+
+    bool clicked = ImGui::InvisibleButton(id, ImVec2(w, h));
+    if (clicked) *v = !(*v);
+
+    ImU32 bgCol = *v
+        ? ImGui::ColorConvertFloat4ToU32(accent)
+        : (isDark ? IM_COL32(62, 62, 70, 255) : IM_COL32(195, 195, 206, 255));
+    ImU32 borderCol = *v
+        ? ImGui::ColorConvertFloat4ToU32(ImVec4(accent.x, accent.y, accent.z, 0.9f))
+        : (isDark ? IM_COL32(255, 255, 255, 34) : IM_COL32(0, 0, 0, 32));
+    dl->AddRectFilled(p, ImVec2(p.x + w, p.y + h), bgCol, radius);
+    dl->AddRect(p, ImVec2(p.x + w, p.y + h), borderCol, radius, 0, 1.0f);
+
+    float pad = Sx(3.0f);
+    float thumbR = radius - pad;
+    float cx = *v ? (p.x + w - radius) : (p.x + radius);
+    dl->AddCircleFilled(ImVec2(cx, p.y + radius), thumbR, IM_COL32(255, 255, 255, 255), 18);
+    return clicked;
+}
+
+enum class BtnStyle { Secondary, Primary, Danger, Success, SpecialKey };
+
+static ImVec4 MixColor(const ImVec4& a, const ImVec4& b, float t) {
+    return ImVec4(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t, a.z + (b.z - a.z) * t, a.w + (b.w - a.w) * t);
+}
+
+bool DrawGlassButton(AppState& app, const char* label, ImVec2 size, BtnStyle bstyle = BtnStyle::Secondary, bool allowRepeat = false) {
+    ImVec2 p = ImGui::GetCursorScreenPos();
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    const auto& acc = kAccents[app.accentIdx];
+    const bool dark = app.isDarkUi();
+
+    if (allowRepeat) ImGui::PushButtonRepeat(true);
+    bool clicked = ImGui::InvisibleButton(label, size);
+    bool held = ImGui::IsItemActive();
+    bool hovered = ImGui::IsItemHovered();
+    if (allowRepeat) ImGui::PopButtonRepeat();
+
+    ImVec2 pMax(p.x + size.x, p.y + size.y);
+    float rounding = ImGui::GetStyle().FrameRounding;
+
+    ImVec4 baseCol;
+    ImVec4 txtCol = ImGui::GetStyleColorVec4(ImGuiCol_Text);
+    bool colored = false;
+    if (bstyle == BtnStyle::Primary) {
+        baseCol = acc.color;
+        txtCol = acc.textOnAccent;
+        colored = true;
+    } else if (bstyle == BtnStyle::Danger) {
+        baseCol = ImVec4(0.76f, 0.18f, 0.21f, 1.0f);
+        txtCol = ImVec4(1.0f, 1.0f, 1.0f, 1.0f);
+        colored = true;
+    } else if (bstyle == BtnStyle::Success) {
+        baseCol = ImVec4(0.14f, 0.56f, 0.35f, 1.0f);
+        txtCol = ImVec4(1.0f, 1.0f, 1.0f, 1.0f);
+        colored = true;
+    } else if (bstyle == BtnStyle::SpecialKey) {
+        baseCol = (app.theme == ThemeMode::PureBlack)
+                      ? ImVec4(0.080f, 0.080f, 0.092f, 1.0f)
+                      : (dark ? ImVec4(0.135f, 0.135f, 0.150f, 1.0f)
+                              : ImVec4(0.865f, 0.870f, 0.895f, 1.0f));
+    } else {
+        baseCol = ImGui::GetStyleColorVec4(ImGuiCol_Button);
+    }
+
+    if (held) {
+        baseCol = MixColor(baseCol, ImVec4(0.0f, 0.0f, 0.0f, 1.0f), 0.18f);
+    } else if (hovered) {
+        baseCol = MixColor(baseCol, ImVec4(1.0f, 1.0f, 1.0f, 1.0f), dark ? 0.07f : 0.04f);
+    }
+
+    if (app.glassButtons) {
+        ImVec4 fillBL, fillTR, rimTL, rimBR;
+        if (colored) {
+            fillBL = MixColor(baseCol, ImVec4(0.0f, 0.0f, 0.0f, 1.0f), 0.10f);
+            fillTR = MixColor(baseCol, ImVec4(1.0f, 1.0f, 1.0f, 1.0f), 0.14f);
+            rimTL  = MixColor(baseCol, ImVec4(1.0f, 1.0f, 1.0f, 1.0f), 0.58f);
+            rimBR  = MixColor(baseCol, ImVec4(0.0f, 0.0f, 0.0f, 1.0f), 0.44f);
+        } else if (dark) {
+            fillBL = MixColor(baseCol, ImVec4(0.0f, 0.0f, 0.0f, 1.0f), 0.30f);
+            fillTR = MixColor(baseCol, ImVec4(1.0f, 1.0f, 1.0f, 1.0f), 0.15f);
+            rimTL  = ImVec4(0.03f, 0.03f, 0.04f, 0.85f);
+            rimBR  = ImVec4(0.60f, 0.60f, 0.66f, 0.56f);
+        } else {
+            fillBL = MixColor(baseCol, ImVec4(0.83f, 0.85f, 0.91f, 1.0f), 0.25f);
+            fillTR = ImVec4(1.0f, 1.0f, 1.0f, 1.0f);
+            rimTL  = ImVec4(1.0f, 1.0f, 1.0f, 0.95f);
+            rimBR  = ImVec4(0.42f, 0.43f, 0.48f, 0.44f);
+        }
+
+        int vtxStart = dl->VtxBuffer.Size;
+        dl->AddRectFilled(p, pMax, IM_COL32(255, 255, 255, 255), rounding);
+        ImGui::ShadeVertsLinearColorGradientKeepAlpha(
+            dl, vtxStart, dl->VtxBuffer.Size,
+            ImVec2(p.x, pMax.y), ImVec2(pMax.x, p.y),
+            ImGui::ColorConvertFloat4ToU32(fillBL), ImGui::ColorConvertFloat4ToU32(fillTR)
+        );
+
+        int rimStart = dl->VtxBuffer.Size;
+        dl->AddRect(p, pMax, IM_COL32(255, 255, 255, 255), rounding, 0, Sx(1.75f));
+        ImGui::ShadeVertsLinearColorGradientKeepAlpha(
+            dl, rimStart, dl->VtxBuffer.Size,
+            ImVec2(p.x, p.y), ImVec2(pMax.x, pMax.y),
+            ImGui::ColorConvertFloat4ToU32(rimTL), ImGui::ColorConvertFloat4ToU32(rimBR)
+        );
+    } else {
+        ImVec4 flatBorder = colored ? baseCol : ImGui::GetStyleColorVec4(ImGuiCol_Border);
+        dl->AddRectFilled(p, pMax, ImGui::ColorConvertFloat4ToU32(baseCol), rounding);
+        dl->AddRect(p, pMax, ImGui::ColorConvertFloat4ToU32(flatBorder), rounding, 0, 1.0f);
+    }
+
+    const char* textEnd = ImGui::FindRenderedTextEnd(label);
+    if (textEnd > label) {
+        ImVec2 ts = ImGui::CalcTextSize(label, textEnd);
+        ImVec2 tp(p.x + (size.x - ts.x) * 0.5f, p.y + (size.y - ts.y) * 0.5f);
+        dl->AddText(tp, ImGui::ColorConvertFloat4ToU32(txtCol), label, textEnd);
+    }
+    return clicked;
+}
+
+void DrawBatteryIcon(ImDrawList* dl, ImVec2 pos, float w, float h, int pct, bool charging, bool isDark) {
+    float nubW = Sx(2.5f);
+    float bodyW = w - nubW - Sx(1.0f);
+    ImU32 stroke = isDark ? IM_COL32(220, 220, 228, 220) : IM_COL32(40, 40, 50, 220);
+
+    // Battery shell + positive terminal nub
+    dl->AddRect(pos, ImVec2(pos.x + bodyW, pos.y + h), stroke, Sx(2.5f), 0, 1.3f);
+    float nubH = h * 0.46f;
+    float nubY = pos.y + (h - nubH) * 0.5f;
+    dl->AddRectFilled(ImVec2(pos.x + bodyW + Sx(0.5f), nubY),
+                      ImVec2(pos.x + bodyW + Sx(0.5f) + nubW, nubY + nubH),
+                      stroke, Sx(1.0f));
+
+    // Inner fill bar
+    float pad = Sx(2.0f);
+    float maxFillW = std::max(0.0f, bodyW - pad * 2.0f);
+    float frac = (pct >= 0) ? std::clamp(pct / 100.0f, 0.05f, 1.0f) : 0.0f;
+    ImU32 fillCol = IM_COL32(66, 205, 114, 255); // healthy green
+    if (charging) {
+        fillCol = IM_COL32(74, 222, 128, 255);
+    } else if (pct >= 0 && pct <= 20) {
+        fillCol = IM_COL32(239, 68, 68, 255); // low red
+    } else if (pct >= 0 && pct <= 40) {
+        fillCol = IM_COL32(245, 185, 36, 255); // medium amber
+    }
+
+    if (frac > 0.0f) {
+        dl->AddRectFilled(ImVec2(pos.x + pad, pos.y + pad),
+                          ImVec2(pos.x + pad + maxFillW * frac, pos.y + h - pad),
+                          fillCol, Sx(1.2f));
+    }
+
+    // Tiny white lightning mark if charging
+    if (charging) {
+        float cx = pos.x + bodyW * 0.5f;
+        float cy = pos.y + h * 0.5f;
+        dl->AddLine(ImVec2(cx + Sx(1.5f), cy - Sx(3.0f)), ImVec2(cx - Sx(1.2f), cy + Sx(0.3f)), IM_COL32(15, 15, 18, 255), 1.5f);
+        dl->AddLine(ImVec2(cx - Sx(1.2f), cy + Sx(0.3f)), ImVec2(cx + Sx(1.2f), cy - Sx(0.2f)), IM_COL32(15, 15, 18, 255), 1.5f);
+        dl->AddLine(ImVec2(cx + Sx(1.2f), cy - Sx(0.2f)), ImVec2(cx - Sx(1.5f), cy + Sx(3.0f)), IM_COL32(15, 15, 18, 255), 1.5f);
+    }
+}
+
+void DrawFaviconAt(AppState& app, ImDrawList* dl, const std::string& url, ImVec2 pos, float size) {
+    std::string dom = ExtractDomain(url);
+    auto it = app.favicons.find(dom);
+    if (it != app.favicons.end() && it->second.texId != 0) {
+        dl->AddImage(static_cast<ImTextureID>(it->second.texId),
+                     pos, ImVec2(pos.x + size, pos.y + size));
+        return;
+    }
+
+    uint32_t h = 2166136261u;
+    for (char c : dom) h = (h ^ static_cast<uint8_t>(c)) * 16777619u;
+    static const ImU32 kPalette[] = {
+        IM_COL32(59, 130, 246, 255),
+        IM_COL32(239, 68, 68, 255),
+        IM_COL32(34, 197, 94, 255),
+        IM_COL32(168, 85, 247, 255),
+        IM_COL32(245, 158, 11, 255),
+        IM_COL32(20, 184, 166, 255)
+    };
+    ImU32 bg = kPalette[h % 6];
+    dl->AddRectFilled(pos, ImVec2(pos.x + size, pos.y + size), bg, Sx(5.0f));
+
+    char initial[2] = {'W', '\0'};
+    std::string clean = dom;
+    if (clean.rfind("www.", 0) == 0) clean = clean.substr(4);
+    else if (clean.rfind("m.", 0) == 0) clean = clean.substr(2);
+    else if (clean.rfind("lite.", 0) == 0) clean = clean.substr(5);
+    if (!clean.empty()) initial[0] = static_cast<char>(std::toupper(static_cast<unsigned char>(clean[0])));
+
+    ImVec2 ts = ImGui::CalcTextSize(initial);
+    dl->AddText(ImVec2(pos.x + (size - ts.x) * 0.5f, pos.y + (size - ts.y) * 0.5f),
+                IM_COL32(255, 255, 255, 255), initial);
+}
+
+// -------------------- DRAWING --------------------
+void DrawTopScreen(AppState& app) {
+    WebTab* tab = app.currentTab();
+    if (tab->eglImgDirty && tab->pendingEglImg && tab->texId && g_glEGLImageTargetTexture2DOES) {
+        struct wpe_fdo_egl_exported_image* prev = tab->currentEglImg;
+        tab->currentEglImg = tab->pendingEglImg;
+        tab->pendingEglImg = nullptr;
+        tab->eglImgDirty = false;
+
+        glBindTexture(GL_TEXTURE_2D, tab->texId);
+        g_glEGLImageTargetTexture2DOES(GL_TEXTURE_2D, wpe_fdo_egl_exported_image_get_egl_image(tab->currentEglImg));
+        glBindTexture(GL_TEXTURE_2D, 0);
+
+        if (prev) {
+            wpe_view_backend_exportable_fdo_egl_dispatch_release_exported_image(tab->exportable, prev);
+        }
+    } else if (tab->texDirty && tab->texId) {
+        GLenum fmt = g_hasBgraExt ? GL_BGRA_EXT : GL_RGBA;
+        glBindTexture(GL_TEXTURE_2D, tab->texId);
+        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, g_panelW, g_panelH, fmt, GL_UNSIGNED_BYTE, tab->rgbaBuf.data());
+        glBindTexture(GL_TEXTURE_2D, 0);
+        tab->texDirty = false;
+    }
+
+    ImDrawList* bg = ImGui::GetBackgroundDrawList();
+    bg->AddImage(static_cast<ImTextureID>(tab->texId),
+                 ImVec2(0.0f, 0.0f), ImVec2(static_cast<float>(g_panelW), static_cast<float>(g_panelH)));
+
+    // Subtle Zen translucent HUD pill on top screen (e.g., when pressing R2 to switch video aspect ratio)
+    if (!app.topToastText.empty() && SDL_GetTicks() < app.topToastUntil) {
+        ImVec2 ts = ImGui::CalcTextSize(app.topToastText.c_str());
+        float padX = Sx(14.0f), padY = Sx(7.0f);
+        float pillW = ts.x + padX * 2.0f;
+        float pillH = ts.y + padY * 2.0f;
+        float px = (static_cast<float>(g_panelW) - pillW) * 0.5f;
+        float py = Sx(16.0f);
+        const auto& acc = kAccents[app.accentIdx];
+        bg->AddRectFilled(ImVec2(px, py), ImVec2(px + pillW, py + pillH), IM_COL32(16, 16, 20, 225), Sx(12.0f));
+        bg->AddRect(ImVec2(px, py), ImVec2(px + pillW, py + pillH),
+                    ImGui::ColorConvertFloat4ToU32(ImVec4(acc.color.x, acc.color.y, acc.color.z, 0.85f)),
+                    Sx(12.0f), 0, 1.5f);
+        bg->AddText(ImVec2(px + padX, py + padY), IM_COL32(245, 245, 250, 255), app.topToastText.c_str());
+    }
+}
+
+void DrawKeyboard(AppState& app) {
+    const auto& str = S(app.lang);
+    const auto& acc = kAccents[app.accentIdx];
+    const bool dark = app.isDarkUi();
+
+    // Slim utility strip right above keyboard: Target | Cinema Mode | Fullscreen Toggle/Exit | Zoom -/+
+    {
+        float h = Sx(30.0f);
+        if (DrawGlassButton(app, app.typeToPage ? str.typingPage : str.typingUrl,
+                            ImVec2(Sx(84.0f), h),
+                            app.typeToPage ? BtnStyle::Success : BtnStyle::Secondary)) {
+            app.typeToPage = !app.typeToPage;
+        }
+
+        ImGui::SameLine(0.0f, Sx(6.0f));
+        char cinLbl[32];
+        std::snprintf(cinLbl, sizeof(cinLbl), "☾ %s##cinema", str.cinemaLbl);
+        if (DrawGlassButton(app, cinLbl, ImVec2(Sx(86.0f), h), BtnStyle::Secondary)) {
+            app.setCinemaMode(true);
+        }
+
+        // Dedicated Fullscreen / Exit Fullscreen button (always accessible on bottom screen!)
+        ImGui::SameLine(0.0f, Sx(6.0f));
+        if (DrawGlassButton(app, app.isFullscreen ? str.exitFsBtn : str.enterFsBtn,
+                            ImVec2(Sx(96.0f), h),
+                            app.isFullscreen ? BtnStyle::Danger : BtnStyle::Secondary)) {
+            app.toggleFullscreenNow();
+        }
+
+        // Zoom - / 80% / + aligned right above keyboard
+        WebTab* tab = app.currentTab();
+        float zoomGroupW = Sx(146.0f);
+        float rightX = ImGui::GetCursorPosX() + ImGui::GetContentRegionAvail().x - zoomGroupW;
+        ImGui::SameLine(rightX);
+        if (DrawGlassButton(app, "−##zoom_out", ImVec2(Sx(38.0f), h), BtnStyle::Secondary)) {
+            app.queueZoomChange(tab->zoomPct - 10);
+        }
+        ImGui::SameLine(0.0f, Sx(4.0f));
+        char zbuf[16];
+        std::snprintf(zbuf, sizeof(zbuf), "%d%%", tab->zoomPct);
+        if (DrawGlassButton(app, zbuf, ImVec2(Sx(62.0f), h), BtnStyle::Secondary)) {
+            app.queueZoomChange(80);
+        }
+        ImGui::SameLine(0.0f, Sx(4.0f));
+        if (DrawGlassButton(app, "+##zoom_in", ImVec2(Sx(38.0f), h), BtnStyle::Secondary)) {
+            app.queueZoomChange(tab->zoomPct + 10);
+        }
+    }
+
+    ImGui::Dummy(ImVec2(0.0f, Sx(4.0f)));
+
+    static const char* kAlpha[4][10] = {
+        {"q","w","e","r","t","y","u","i","o","p"},
+        {"a","s","d","f","g","h","j","k","l","BKSP"},
+        {"SHFT","z","x","c","v","b","n","m",".","/"},
+        {"123","https://","SPACE",".com","ENTER", nullptr, nullptr, nullptr, nullptr, nullptr}
+    };
+    static const char* kSym[4][10] = {
+        {"1","2","3","4","5","6","7","8","9","0"},
+        {"@","#","$","%","&","-","_","=","+","BKSP"},
+        {"!","?",":",";","(",")","[","]",".","/"},
+        {"áç","www.","SPACE",".org","ENTER", nullptr, nullptr, nullptr, nullptr, nullptr}
+    };
+    static const char* kAcc[4][10] = {
+        {"á","à","â","ã","é","ê","í","ó","ô","õ"},
+        {"ú","ç","Á","É","Í","Ó","Ú","Ç",",","BKSP"},
+        {"~","^","'","\"","<",">","\\","|",".","/"},
+        {"ABC","https://","SPACE",".br","ENTER", nullptr, nullptr, nullptr, nullptr, nullptr}
+    };
+
+    const float availW = ImGui::GetContentRegionAvail().x;
+    const float rowH = std::min(Sx(58.0f), (ImGui::GetContentRegionAvail().y - Sx(18.0f)) / 4.0f);
+
+    if (app.fontKeys) ImGui::PushFont(app.fontKeys);
+
+    for (int r = 0; r < 4; ++r) {
+        int count = (r < 3) ? 10 : 5;
+        float spacing = Sx(5.0f);
+        float totalW = availW - spacing * (count - 1);
+
+        for (int c = 0; c < count; ++c) {
+            if (c > 0) ImGui::SameLine(0.0f, spacing);
+            const char* key = nullptr;
+            if (app.kbLayer == KbLayer::Alpha) key = kAlpha[r][c];
+            else if (app.kbLayer == KbLayer::Sym) key = kSym[r][c];
+            else key = kAcc[r][c];
+            if (!key) continue;
+
+            float w = totalW / count;
+            if (r == 3) {
+                if (std::strcmp(key, "SPACE") == 0) w = totalW * 0.34f;
+                else if (std::strcmp(key, "ENTER") == 0) w = totalW * 0.19f;
+                else if (std::strcmp(key, "https://") == 0 || std::strcmp(key, "www.") == 0) w = totalW * 0.17f;
+                else w = totalW * 0.15f;
+            }
+
+            std::string label = key;
+            bool isSpecial = false;
+            bool isAccent = false;
+            bool allowRepeat = true;
+
+            if (std::strcmp(key, "BKSP") == 0) { label = "⌫"; isSpecial = true; }
+            else if (std::strcmp(key, "SHFT") == 0) { label = "⇧"; isSpecial = true; allowRepeat = false; if (app.shiftOn) isAccent = true; }
+            else if (std::strcmp(key, "SPACE") == 0) { label = str.spaceKey; isSpecial = true; }
+            else if (std::strcmp(key, "ENTER") == 0) { label = app.typeToPage ? str.sendBtn : str.goBtn; isAccent = true; allowRepeat = false; }
+            else if (std::strcmp(key, "123") == 0 || std::strcmp(key, "áç") == 0 || std::strcmp(key, "ABC") == 0) {
+                isSpecial = true; allowRepeat = false;
+            } else if (std::strcmp(key, "https://") == 0 || std::strcmp(key, "www.") == 0 ||
+                       std::strcmp(key, ".com") == 0 || std::strcmp(key, ".org") == 0 || std::strcmp(key, ".br") == 0) {
+                isSpecial = true; allowRepeat = false;
+            } else if (app.kbLayer == KbLayer::Alpha && app.shiftOn && label.size() == 1 &&
+                       label[0] >= 'a' && label[0] <= 'z') {
+                label[0] = static_cast<char>(label[0] - 'a' + 'A');
+            }
+
+            bool useSmallFont = (label.size() > 2 && std::strcmp(key, "BKSP") != 0 && std::strcmp(key, "SHFT") != 0);
+            if (useSmallFont && app.fontRegular) ImGui::PushFont(app.fontRegular);
+
+            BtnStyle keyStyle = isAccent ? BtnStyle::Primary : (isSpecial ? BtnStyle::SpecialKey : BtnStyle::Secondary);
+
+            ImGui::PushID(r * 16 + c);
+            if (DrawGlassButton(app, label.c_str(), ImVec2(w, rowH), keyStyle, allowRepeat)) {
+                if (std::strcmp(key, "SHFT") == 0) {
+                    app.shiftOn = !app.shiftOn;
+                } else if (std::strcmp(key, "123") == 0) {
+                    app.kbLayer = KbLayer::Sym;
+                } else if (std::strcmp(key, "áç") == 0) {
+                    app.kbLayer = KbLayer::Accents;
+                } else if (std::strcmp(key, "ABC") == 0) {
+                    app.kbLayer = KbLayer::Alpha;
+                } else if (app.typeToPage) {
+                    if (std::strcmp(key, "BKSP") == 0) app.dispatchKeySym(0xff08, 0);
+                    else if (std::strcmp(key, "SPACE") == 0) app.dispatchKeySym(0x0020, ' ');
+                    else if (std::strcmp(key, "ENTER") == 0) app.dispatchKeySym(0xff0d, '\r');
+                    else {
+                        app.sendUtf8ToPage(label);
+                        if (app.shiftOn && label.size() == 1) app.shiftOn = false;
+                    }
+                } else {
+                    std::string cur = app.urlBuf;
+                    if (std::strcmp(key, "BKSP") == 0) {
+                        PopLastUtf8Char(cur);
+                        std::snprintf(app.urlBuf, sizeof(app.urlBuf), "%s", cur.c_str());
+                    } else if (std::strcmp(key, "SPACE") == 0) {
+                        cur += ' ';
+                        std::snprintf(app.urlBuf, sizeof(app.urlBuf), "%s", cur.c_str());
+                    } else if (std::strcmp(key, "ENTER") == 0) {
+                        app.navigate(app.urlBuf);
+                    } else {
+                        cur += label;
+                        std::snprintf(app.urlBuf, sizeof(app.urlBuf), "%s", cur.c_str());
+                        if (app.shiftOn && label.size() == 1) app.shiftOn = false;
+                    }
+                }
+            }
+            ImGui::PopID();
+
+            if (useSmallFont && app.fontRegular) ImGui::PopFont();
+        }
+    }
+
+    if (app.fontKeys) ImGui::PopFont();
+}
+
+void DrawLibrary(AppState& app) {
+    const auto& str = S(app.lang);
+    const auto& acc = kAccents[app.accentIdx];
+
+    float subW = (ImGui::GetContentRegionAvail().x - Sx(12.0f)) / 3.0f;
+    auto subBtn = [&](const char* lbl, LibrarySubTab st) {
+        bool active = (app.libSub == st);
+        if (DrawGlassButton(app, lbl, ImVec2(subW, Sx(30.0f)), active ? BtnStyle::Primary : BtnStyle::Secondary)) {
+            app.libSub = st;
+        }
+    };
+    subBtn(str.subBookmarks, LibrarySubTab::Bookmarks);
+    ImGui::SameLine(0.0f, Sx(6.0f));
+    subBtn(str.subHistory, LibrarySubTab::History);
+    ImGui::SameLine(0.0f, Sx(6.0f));
+    subBtn(str.subDownloads, LibrarySubTab::Downloads);
+
+    ImGui::Dummy(ImVec2(0.0f, Sx(4.0f)));
+    ImGui::BeginChild("LibContent", ImVec2(0, 0), false);
+    HandleTouchDragScroll(app, true, false);
+
+    if (app.libSub == LibrarySubTab::Bookmarks) {
+        if (app.bookmarks.empty()) {
+            ImGui::TextDisabled("%s", str.noBookmarks);
+        } else {
+            float availW = ImGui::GetContentRegionAvail().x;
+            float colW = (availW - Sx(10.0f)) * 0.5f;
+            float cardH = Sx(60.0f);
+            int removeIdx = -1;
+            for (size_t i = 0; i < app.bookmarks.size(); ++i) {
+                if (i % 2 == 1) ImGui::SameLine(0.0f, Sx(10.0f));
+                ImGui::PushID(static_cast<int>(i));
+                ImVec2 startPos = ImGui::GetCursorScreenPos();
+                float mainBtnW = colW - Sx(32.0f);
+                if (ImGui::Button("##bm_card", ImVec2(mainBtnW, cardH))) {
+                    app.navigate(app.bookmarks[i].url);
+                    app.mode = DeckMode::Keyboard;
+                    app.typeToPage = true;
+                }
+                ImDrawList* dl = ImGui::GetWindowDrawList();
+                DrawFaviconAt(app, dl, app.bookmarks[i].url,
+                              ImVec2(startPos.x + Sx(10.0f), startPos.y + (cardH - Sx(24.0f)) * 0.5f), Sx(24.0f));
+                ImU32 textCol = ImGui::GetColorU32(ImGuiCol_Text);
+                ImU32 dimCol  = ImGui::GetColorU32(ImGuiCol_TextDisabled);
+                dl->AddText(ImVec2(startPos.x + Sx(42.0f), startPos.y + Sx(10.0f)), textCol,
+                            TruncateUtf8(app.bookmarks[i].title, 20).c_str());
+                dl->AddText(ImVec2(startPos.x + Sx(42.0f), startPos.y + Sx(32.0f)), dimCol,
+                            TruncateUtf8(ExtractDomain(app.bookmarks[i].url), 24).c_str());
+                ImGui::SameLine(0.0f, Sx(2.0f));
+                if (ImGui::Button("✕##del_bm", ImVec2(Sx(30.0f), cardH))) {
+                    removeIdx = static_cast<int>(i);
+                }
+                ImGui::PopID();
+            }
+            if (removeIdx >= 0) {
+                app.bookmarks.erase(app.bookmarks.begin() + removeIdx);
+                app.saveBookmarks();
+            }
+        }
+    } else if (app.libSub == LibrarySubTab::History) {
+        if (app.history.empty()) {
+            ImGui::TextDisabled("%s", str.noHistory);
+        } else {
+            float fullW = ImGui::GetContentRegionAvail().x;
+            float rowH = Sx(48.0f);
+            for (size_t i = 0; i < app.history.size(); ++i) {
+                ImGui::PushID(2000 + static_cast<int>(i));
+                ImVec2 pos = ImGui::GetCursorScreenPos();
+                if (ImGui::Button("##hist_row", ImVec2(fullW, rowH))) {
+                    app.navigate(app.history[i].url);
+                    app.mode = DeckMode::Keyboard;
+                    app.typeToPage = true;
+                }
+                ImDrawList* dl = ImGui::GetWindowDrawList();
+                DrawFaviconAt(app, dl, app.history[i].url,
+                              ImVec2(pos.x + Sx(10.0f), pos.y + (rowH - Sx(22.0f)) * 0.5f), Sx(22.0f));
+                dl->AddText(ImVec2(pos.x + Sx(40.0f), pos.y + Sx(6.0f)), ImGui::GetColorU32(ImGuiCol_Text),
+                            TruncateUtf8(app.history[i].title, 48).c_str());
+                dl->AddText(ImVec2(pos.x + Sx(40.0f), pos.y + Sx(25.0f)), ImGui::GetColorU32(ImGuiCol_TextDisabled),
+                            TruncateUtf8(app.history[i].url, 56).c_str());
+                ImGui::PopID();
+            }
+        }
+    } else {
+        if (app.downloads.empty()) {
+            ImGui::TextDisabled("%s", str.noDownloads);
+        } else {
+            for (const DownloadItem* d : app.downloads) {
+                char line[160];
+                const char* st = d->failed ? "ERRO" : (d->finished ? "OK" : "...");
+                std::snprintf(line, sizeof(line), "%s  (%d%%) [%s]",
+                              d->filename.c_str(), static_cast<int>(d->progress * 100.0), st);
+                ImGui::TextUnformatted(line);
+                ImGui::ProgressBar(static_cast<float>(d->progress), ImVec2(-1.0f, Sx(10.0f)), "");
+                ImGui::Spacing();
+            }
+        }
+    }
+
+    ImGui::EndChild();
+}
+
+void DrawSettings(AppState& app) {
+    const auto& str = S(app.lang);
+    const auto& acc = kAccents[app.accentIdx];
+    const bool dark = app.isDarkUi();
+
+    // Zen Browser-style 2-pane Settings: Left category sidebar + Right scrollable content pane
+    const float sidebarW = Sx(146.0f);
+    ImVec4 sideBg = (app.theme == ThemeMode::PureBlack)
+                        ? ImVec4(0.03f, 0.03f, 0.035f, 1.0f)
+                        : (dark ? ImVec4(0.095f, 0.095f, 0.105f, 1.0f)
+                                : ImVec4(0.885f, 0.888f, 0.905f, 1.0f));
+    ImVec4 cardBg = (app.theme == ThemeMode::PureBlack)
+                        ? ImVec4(0.075f, 0.075f, 0.088f, 1.0f)
+                        : (dark ? ImVec4(0.145f, 0.145f, 0.158f, 1.0f)
+                                : ImVec4(0.975f, 0.975f, 0.985f, 1.0f));
+
+    ImGui::PushStyleColor(ImGuiCol_ChildBg, sideBg);
+    ImGui::BeginChild("SettingsSidebar", ImVec2(sidebarW, 0), true);
+    HandleTouchDragScroll(app, true, false);
+
+    auto sideItem = [&](const char* icon, const char* label, SettingsSection sec) {
+        bool active = (app.settingsSec == sec);
+        float itemH = Sx(38.0f);
+        float itemW = ImGui::GetContentRegionAvail().x;
+        ImVec2 pos = ImGui::GetCursorScreenPos();
+
+        if (active) {
+            ImVec4 pillBg = dark ? ImVec4(0.22f, 0.22f, 0.245f, 1.0f) : ImVec4(1.0f, 1.0f, 1.0f, 1.0f);
+            ImGui::PushStyleColor(ImGuiCol_Button, pillBg);
+            ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(acc.color.x, acc.color.y, acc.color.z, 0.75f));
+        } else {
+            ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0, 0, 0, 0));
+            ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0, 0, 0, 0));
+        }
+
+        char idBuf[64];
+        std::snprintf(idBuf, sizeof(idBuf), "##sec_%d", static_cast<int>(sec));
+        if (ImGui::Button(idBuf, ImVec2(itemW, itemH))) {
+            app.settingsSec = sec;
+        }
+        ImGui::PopStyleColor(2);
+
+        ImDrawList* dl = ImGui::GetWindowDrawList();
+        if (active) {
+            // Subtle accent left pill bar (Zen style)
+            dl->AddRectFilled(
+                ImVec2(pos.x + Sx(3.0f), pos.y + Sx(8.0f)),
+                ImVec2(pos.x + Sx(6.0f), pos.y + itemH - Sx(8.0f)),
+                ImGui::ColorConvertFloat4ToU32(acc.color), Sx(2.0f)
+            );
+        }
+        ImU32 txtCol = active ? ImGui::GetColorU32(ImGuiCol_Text)
+                              : ImGui::GetColorU32(ImGuiCol_TextDisabled);
+        char full[64];
+        std::snprintf(full, sizeof(full), "%s  %s", icon, label);
+        ImVec2 ts = ImGui::CalcTextSize(full);
+        dl->AddText(ImVec2(pos.x + Sx(12.0f), pos.y + (itemH - ts.y) * 0.5f), txtCol, full);
+    };
+
+    sideItem("⚙", str.secGeneral, SettingsSection::General);
+    sideItem("◈", str.secAppearance, SettingsSection::Appearance);
+    sideItem("◎", str.secBrowsing, SettingsSection::Browsing);
+    sideItem("◆", str.secPrivacy, SettingsSection::Privacy);
+    sideItem("▣", str.secControls, SettingsSection::Controls);
+    sideItem("i", str.secAbout, SettingsSection::About);
+
+    ImGui::EndChild();
+    ImGui::PopStyleColor();
+
+    ImGui::SameLine(0.0f, Sx(8.0f));
+
+    // Right Content Pane
+    ImGui::BeginChild("SettingsRight", ImVec2(0, 0), false);
+    HandleTouchDragScroll(app, true, false);
+
+    float availW = ImGui::GetContentRegionAvail().x;
+    float btnH = Sx(34.0f);
+
+    auto sectionHeading = [&](const char* title) {
+        if (app.fontBold) ImGui::PushFont(app.fontBold);
+        ImGui::TextUnformatted(title);
+        if (app.fontBold) ImGui::PopFont();
+        ImGui::Spacing();
+    };
+
+    auto optBtn = [&](const char* label, bool selected, float w) -> bool {
+        return DrawGlassButton(app, label, ImVec2(w, btnH), selected ? BtnStyle::Primary : BtnStyle::Secondary);
+    };
+
+    if (app.settingsSec == SettingsSection::General) {
+        sectionHeading(str.secGeneral);
+
+        // Card: Language
+        ImGui::PushStyleColor(ImGuiCol_ChildBg, cardBg);
+        ImGui::BeginChild("CardLang", ImVec2(availW, Sx(82.0f)), true, ImGuiWindowFlags_NoScrollbar);
+        ImGui::Text("%s", str.languageLbl);
+        float halfW = (ImGui::GetContentRegionAvail().x - Sx(8.0f)) * 0.5f;
+        if (optBtn("Português (BR)", app.lang == Lang::PtBr, halfW)) {
+            app.lang = Lang::PtBr;
+            app.applySettingsToAllTabs(false);
+            app.saveSettings();
+        }
+        ImGui::SameLine(0.0f, Sx(8.0f));
+        if (optBtn("English", app.lang == Lang::En, halfW)) {
+            app.lang = Lang::En;
+            app.applySettingsToAllTabs(false);
+            app.saveSettings();
+        }
+        ImGui::EndChild();
+        ImGui::PopStyleColor();
+
+        ImGui::Dummy(ImVec2(0.0f, Sx(6.0f)));
+
+        // Card: Exit browser (safely moved here from Row 1!)
+        ImGui::PushStyleColor(ImGuiCol_ChildBg, cardBg);
+        ImGui::BeginChild("CardExit", ImVec2(availW, Sx(102.0f)), true, ImGuiWindowFlags_NoScrollbar);
+        ImGui::Text("%s", str.exitSectionLbl);
+        ImGui::TextDisabled("%s", str.exitHint);
+        ImGui::Dummy(ImVec2(0.0f, Sx(2.0f)));
+        if (DrawGlassButton(app, str.exitBrowserBtn, ImVec2(ImGui::GetContentRegionAvail().x, Sx(36.0f)), BtnStyle::Danger)) {
+            app.running = false;
+        }
+        ImGui::EndChild();
+        ImGui::PopStyleColor();
+    } else if (app.settingsSec == SettingsSection::Appearance) {
+        sectionHeading(str.secAppearance);
+
+        // Card: 3 Themes (Zen Dark / Pure Black / Zen Light)
+        ImGui::PushStyleColor(ImGuiCol_ChildBg, cardBg);
+        ImGui::BeginChild("CardTheme", ImVec2(availW, Sx(82.0f)), true, ImGuiWindowFlags_NoScrollbar);
+        ImGui::Text("%s", str.themeLbl);
+        float thirdW = (ImGui::GetContentRegionAvail().x - Sx(12.0f)) / 3.0f;
+        if (optBtn(str.themeZenDark, app.theme == ThemeMode::ZenDark, thirdW)) {
+            app.theme = ThemeMode::ZenDark;
+            ApplyBananaTheme(app.theme, app.accentIdx);
+            app.saveSettings();
+        }
+        ImGui::SameLine(0.0f, Sx(6.0f));
+        if (optBtn(str.themePureBlack, app.theme == ThemeMode::PureBlack, thirdW)) {
+            app.theme = ThemeMode::PureBlack;
+            ApplyBananaTheme(app.theme, app.accentIdx);
+            app.saveSettings();
+        }
+        ImGui::SameLine(0.0f, Sx(6.0f));
+        if (optBtn(str.themeLight, app.theme == ThemeMode::ZenLight, thirdW)) {
+            app.theme = ThemeMode::ZenLight;
+            ApplyBananaTheme(app.theme, app.accentIdx);
+            app.saveSettings();
+        }
+        ImGui::EndChild();
+        ImGui::PopStyleColor();
+
+        ImGui::Dummy(ImVec2(0.0f, Sx(6.0f)));
+
+        // Card: Liquid Glass vs Flat Buttons Toggle!
+        ImGui::PushStyleColor(ImGuiCol_ChildBg, cardBg);
+        ImGui::BeginChild("CardGlass", ImVec2(availW, Sx(72.0f)), true, ImGuiWindowFlags_NoScrollbar);
+        ImGui::BeginGroup();
+        ImGui::Text("%s", str.glassTitle);
+        ImGui::TextDisabled("%s", str.glassDesc);
+        ImGui::EndGroup();
+        ImGui::SameLine(ImGui::GetContentRegionAvail().x + ImGui::GetCursorPosX() - Sx(46.0f));
+        ImGui::SetCursorPosY(ImGui::GetCursorPosY() + Sx(12.0f));
+        if (DrawZenToggle("##glass_sw", &app.glassButtons, acc.color, dark)) {
+            app.saveSettings();
+        }
+        ImGui::EndChild();
+        ImGui::PopStyleColor();
+
+        ImGui::Dummy(ImVec2(0.0f, Sx(6.0f)));
+
+        // Card: 8 Accent Swatches (2 rows of 4)
+        ImGui::PushStyleColor(ImGuiCol_ChildBg, cardBg);
+        ImGui::BeginChild("CardAccent", ImVec2(availW, Sx(126.0f)), true, ImGuiWindowFlags_NoScrollbar);
+        ImGui::Text("%s", str.accentLbl);
+        float swW = (ImGui::GetContentRegionAvail().x - Sx(18.0f)) / 4.0f;
+        for (int i = 0; i < kAccentCount; ++i) {
+            if (i % 4 != 0) ImGui::SameLine(0.0f, Sx(6.0f));
+            const bool isSelected = (i == app.accentIdx);
+            ImGui::PushID(1000 + i);
+            ImGui::PushStyleColor(ImGuiCol_Button, kAccents[i].color);
+            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, kAccents[i].color);
+            ImGui::PushStyleColor(ImGuiCol_Text, kAccents[i].textOnAccent);
+            if (isSelected) {
+                ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 2.5f);
+                ImGui::PushStyleColor(ImGuiCol_Border, dark ? ImVec4(1, 1, 1, 1) : ImVec4(0.1f, 0.1f, 0.12f, 1));
+            }
+            const char* nm = (app.lang == Lang::PtBr) ? kAccents[i].namePt : kAccents[i].nameEn;
+            if (ImGui::Button(nm, ImVec2(swW, btnH))) {
+                app.accentIdx = i;
+                ApplyBananaTheme(app.theme, app.accentIdx);
+                app.saveSettings();
+            }
+            if (isSelected) {
+                ImGui::PopStyleColor();
+                ImGui::PopStyleVar();
+            }
+            ImGui::PopStyleColor(3);
+            ImGui::PopID();
+        }
+        ImGui::EndChild();
+        ImGui::PopStyleColor();
+    } else if (app.settingsSec == SettingsSection::Browsing) {
+        sectionHeading(str.secBrowsing);
+
+        // Card: Mobile vs Desktop
+        ImGui::PushStyleColor(ImGuiCol_ChildBg, cardBg);
+        ImGui::BeginChild("CardMode", ImVec2(availW, Sx(82.0f)), true, ImGuiWindowFlags_NoScrollbar);
+        ImGui::Text("%s", str.modeLbl);
+        float halfW = (ImGui::GetContentRegionAvail().x - Sx(8.0f)) * 0.5f;
+        if (optBtn(str.modeMobile, app.mobileMode, halfW)) {
+            app.mobileMode = true;
+            app.applySettingsToAllTabs(true);
+            app.saveSettings();
+        }
+        ImGui::SameLine(0.0f, Sx(8.0f));
+        if (optBtn(str.modeDesktop, !app.mobileMode, halfW)) {
+            app.mobileMode = false;
+            app.applySettingsToAllTabs(true);
+            app.saveSettings();
+        }
+        ImGui::EndChild();
+        ImGui::PopStyleColor();
+
+        ImGui::Dummy(ImVec2(0.0f, Sx(6.0f)));
+
+        // Card: YouTube Max Quality (H.264 30fps cap)
+        ImGui::PushStyleColor(ImGuiCol_ChildBg, cardBg);
+        ImGui::BeginChild("CardYtQual", ImVec2(availW, Sx(106.0f)), true, ImGuiWindowFlags_NoScrollbar);
+        ImGui::Text("%s", str.ytQualLbl);
+        ImGui::TextDisabled("%s", str.ytQualHint);
+        float yqW = (ImGui::GetContentRegionAvail().x - Sx(12.0f)) / 3.0f;
+        if (optBtn(str.ytQual360, app.videoQuality == VideoQuality::Cap360p, yqW)) {
+            app.videoQuality = VideoQuality::Cap360p;
+            app.applyAdBlockState();
+            app.saveSettings();
+            if (!app.tabs.empty() && app.currentTab()->webView) webkit_web_view_reload(app.currentTab()->webView);
+        }
+        ImGui::SameLine(0.0f, Sx(6.0f));
+        if (optBtn(str.ytQual480, app.videoQuality == VideoQuality::Cap480p, yqW)) {
+            app.videoQuality = VideoQuality::Cap480p;
+            app.applyAdBlockState();
+            app.saveSettings();
+            if (!app.tabs.empty() && app.currentTab()->webView) webkit_web_view_reload(app.currentTab()->webView);
+        }
+        ImGui::SameLine(0.0f, Sx(6.0f));
+        if (optBtn(str.ytQualAuto, app.videoQuality == VideoQuality::Auto, yqW)) {
+            app.videoQuality = VideoQuality::Auto;
+            app.applyAdBlockState();
+            app.saveSettings();
+            if (!app.tabs.empty() && app.currentTab()->webView) webkit_web_view_reload(app.currentTab()->webView);
+        }
+        ImGui::EndChild();
+        ImGui::PopStyleColor();
+
+        ImGui::Dummy(ImVec2(0.0f, Sx(6.0f)));
+
+        // Card: Performance / Lite Mode (disables heavy CSS blur/shadows/animations)
+        ImGui::PushStyleColor(ImGuiCol_ChildBg, cardBg);
+        ImGui::BeginChild("CardLiteMode", ImVec2(availW, Sx(72.0f)), true, ImGuiWindowFlags_NoScrollbar);
+        ImGui::BeginGroup();
+        ImGui::Text("%s", str.liteModeTitle);
+        ImGui::TextDisabled("%s", str.liteModeDesc);
+        ImGui::EndGroup();
+        ImGui::SameLine(ImGui::GetContentRegionAvail().x + ImGui::GetCursorPosX() - Sx(46.0f));
+        ImGui::SetCursorPosY(ImGui::GetCursorPosY() + Sx(12.0f));
+        if (DrawZenToggle("##litemode_sw", &app.liteMode, acc.color, dark)) {
+            app.applyAdBlockState();
+            app.saveSettings();
+            if (!app.tabs.empty() && app.currentTab()->webView) webkit_web_view_reload(app.currentTab()->webView);
+        }
+        ImGui::EndChild();
+        ImGui::PopStyleColor();
+
+        ImGui::Dummy(ImVec2(0.0f, Sx(6.0f)));
+
+        // Card: 4K Image Resolution Limiter (<= 800px)
+        ImGui::PushStyleColor(ImGuiCol_ChildBg, cardBg);
+        ImGui::BeginChild("CardImgOpt", ImVec2(availW, Sx(72.0f)), true, ImGuiWindowFlags_NoScrollbar);
+        ImGui::BeginGroup();
+        ImGui::Text("%s", str.imgOptTitle);
+        ImGui::TextDisabled("%s", str.imgOptDesc);
+        ImGui::EndGroup();
+        ImGui::SameLine(ImGui::GetContentRegionAvail().x + ImGui::GetCursorPosX() - Sx(46.0f));
+        ImGui::SetCursorPosY(ImGui::GetCursorPosY() + Sx(12.0f));
+        if (DrawZenToggle("##imgopt_sw", &app.limitImages, acc.color, dark)) {
+            app.applyAdBlockState();
+            app.saveSettings();
+            if (!app.tabs.empty() && app.currentTab()->webView) webkit_web_view_reload(app.currentTab()->webView);
+        }
+        ImGui::EndChild();
+        ImGui::PopStyleColor();
+
+        ImGui::Dummy(ImVec2(0.0f, Sx(6.0f)));
+
+        // Card: Video Aspect Ratio (Fit / 14:9 / Crop / Stretch)
+        ImGui::PushStyleColor(ImGuiCol_ChildBg, cardBg);
+        ImGui::BeginChild("CardAspect", ImVec2(availW, Sx(146.0f)), true, ImGuiWindowFlags_NoScrollbar);
+        ImGui::Text("%s", str.aspectLbl);
+        ImGui::TextDisabled("%s", str.aspectHint);
+        float aHalfW = (ImGui::GetContentRegionAvail().x - Sx(8.0f)) * 0.5f;
+        static const VideoAspect kAspects[4] = {
+            VideoAspect::Fit, VideoAspect::Zoom14_9, VideoAspect::Crop, VideoAspect::Stretch
+        };
+        for (int i = 0; i < 4; ++i) {
+            if (i % 2 == 1) ImGui::SameLine(0.0f, Sx(8.0f));
+            if (optBtn(VideoAspectLabel(kAspects[i], app.lang), app.videoAspect == kAspects[i], aHalfW)) {
+                app.videoAspect = kAspects[i];
+                app.saveSettings();
+                app.applyVideoAspectToAllTabs();
+            }
+        }
+        ImGui::EndChild();
+        ImGui::PopStyleColor();
+
+        ImGui::Dummy(ImVec2(0.0f, Sx(6.0f)));
+
+        // Card: Search Engine
+        ImGui::PushStyleColor(ImGuiCol_ChildBg, cardBg);
+        ImGui::BeginChild("CardSearch", ImVec2(availW, Sx(122.0f)), true, ImGuiWindowFlags_NoScrollbar);
+        ImGui::Text("%s", str.searchLbl);
+        float sHalfW = (ImGui::GetContentRegionAvail().x - Sx(8.0f)) * 0.5f;
+        struct SearchOpt { const char* lbl; SearchEngine eng; };
+        static const SearchOpt kEngines[4] = {
+            {"DuckDuckGo Lite", SearchEngine::DdgLite},
+            {"DuckDuckGo",      SearchEngine::DuckDuckGo},
+            {"Google",          SearchEngine::Google},
+            {"Brave Search",    SearchEngine::Brave}
+        };
+        for (int i = 0; i < 4; ++i) {
+            if (i % 2 == 1) ImGui::SameLine(0.0f, Sx(8.0f));
+            if (optBtn(kEngines[i].lbl, app.searchEngine == kEngines[i].eng, sHalfW)) {
+                app.searchEngine = kEngines[i].eng;
+                app.saveSettings();
+            }
+        }
+        ImGui::EndChild();
+        ImGui::PopStyleColor();
+
+        ImGui::Dummy(ImVec2(0.0f, Sx(6.0f)));
+
+        // Card: Default Zoom
+        ImGui::PushStyleColor(ImGuiCol_ChildBg, cardBg);
+        ImGui::BeginChild("CardZoom", ImVec2(availW, Sx(82.0f)), true, ImGuiWindowFlags_NoScrollbar);
+        ImGui::Text("%s", str.defaultZoomLbl);
+        float qW = (ImGui::GetContentRegionAvail().x - Sx(18.0f)) / 4.0f;
+        static const int kZooms[4] = {70, 80, 90, 100};
+        for (int i = 0; i < 4; ++i) {
+            if (i > 0) ImGui::SameLine(0.0f, Sx(6.0f));
+            char zb[16];
+            std::snprintf(zb, sizeof(zb), "%d%%", kZooms[i]);
+            if (optBtn(zb, app.defaultZoomPct == kZooms[i], qW)) {
+                app.queueZoomChange(kZooms[i]);
+            }
+        }
+        ImGui::EndChild();
+        ImGui::PopStyleColor();
+    } else if (app.settingsSec == SettingsSection::Privacy) {
+        sectionHeading(str.secPrivacy);
+
+        // Card: AdBlock with Zen Toggle Switch
+        ImGui::PushStyleColor(ImGuiCol_ChildBg, cardBg);
+        ImGui::BeginChild("CardAdBlock", ImVec2(availW, Sx(72.0f)), true, ImGuiWindowFlags_NoScrollbar);
+        ImGui::BeginGroup();
+        ImGui::Text("%s", str.adBlockTitle);
+        ImGui::TextDisabled("%s", str.adBlockDesc);
+        ImGui::EndGroup();
+        ImGui::SameLine(ImGui::GetContentRegionAvail().x + ImGui::GetCursorPosX() - Sx(46.0f));
+        ImGui::SetCursorPosY(ImGui::GetCursorPosY() + Sx(12.0f));
+        if (DrawZenToggle("##adblock_sw", &app.adBlockEnabled, acc.color, dark)) {
+            app.applyAdBlockState();
+            app.saveSettings();
+            if (!app.tabs.empty()) webkit_web_view_reload(app.currentTab()->webView);
+        }
+        ImGui::EndChild();
+        ImGui::PopStyleColor();
+
+        ImGui::Dummy(ImVec2(0.0f, Sx(6.0f)));
+
+        // Card: Clear cache & cookies
+        ImGui::PushStyleColor(ImGuiCol_ChildBg, cardBg);
+        ImGui::BeginChild("CardClear", ImVec2(availW, Sx(84.0f)), true, ImGuiWindowFlags_NoScrollbar);
+        if (ImGui::Button(str.clearDataBtn, ImVec2(ImGui::GetContentRegionAvail().x, Sx(38.0f)))) {
+            if (app.dataManager) {
+                webkit_website_data_manager_clear(
+                    app.dataManager,
+                    static_cast<WebKitWebsiteDataTypes>(WEBKIT_WEBSITE_DATA_ALL),
+                    0, nullptr, nullptr, nullptr
+                );
+            }
+            app.clearedToastUntil = SDL_GetTicks() + 2500;
+        }
+        if (SDL_GetTicks() < app.clearedToastUntil) {
+            ImGui::TextColored(acc.color, "%s", str.clearedMsg);
+        } else {
+            ImGui::TextDisabled("%s", (app.lang == Lang::PtBr)
+                ? "Remove cookies, sessões de login e cache local."
+                : "Clears cookies, login sessions, and local cache.");
+        }
+        ImGui::EndChild();
+        ImGui::PopStyleColor();
+    } else if (app.settingsSec == SettingsSection::Controls) {
+        sectionHeading(str.secControls);
+
+        ImGui::PushStyleColor(ImGuiCol_ChildBg, cardBg);
+        ImGui::BeginChild("CardCtrl", ImVec2(availW, Sx(242.0f)), true, ImGuiWindowFlags_NoScrollbar);
+        struct BindRow { const char* btn; const char* pt; const char* en; };
+        static const BindRow kBinds[] = {
+            {"Y",        "Play / Pausar vídeo",                  "Play / Pause video"},
+            {"X",        "Entrar / Sair da Tela Cheia",          "Toggle Fullscreen"},
+            {"B",        "Sair da Tela Cheia ou Voltar página",  "Exit Fullscreen / Go Back"},
+            {"◀ / ▶",   "Voltar 10s / Avançar 10s no vídeo",    "Seek -10s / +10s"},
+            {"▲ / ▼",   "Rolar página para cima / baixo",       "Scroll page up / down"},
+            {"L1 / R1",  "Alternar entre abas abertas",          "Switch open tabs"},
+            {"L2",       "Modo Cinema (apaga tela de baixo)",    "Cinema Mode (bottom screen off)"},
+            {"R2",       "Alternar proporção (Fit/14:9/Crop/Stretch)", "Cycle video aspect ratio"},
+            {"SELECT",   "Fechar o navegador",                   "Exit browser"}
+        };
+        for (const auto& b : kBinds) {
+            ImGui::TextColored(acc.color, "%-8s", b.btn);
+            ImGui::SameLine(Sx(88.0f));
+            ImGui::TextUnformatted((app.lang == Lang::PtBr) ? b.pt : b.en);
+        }
+        ImGui::EndChild();
+        ImGui::PopStyleColor();
+    } else {
+        sectionHeading(str.secAbout);
+
+        ImGui::PushStyleColor(ImGuiCol_ChildBg, cardBg);
+        ImGui::BeginChild("CardAbout", ImVec2(availW, Sx(186.0f)), true, ImGuiWindowFlags_NoScrollbar);
+        if (app.fontBold) ImGui::PushFont(app.fontBold);
+        ImGui::Text("BananaBrowser %s", kAppVersion);
+        if (app.fontBold) ImGui::PopFont();
+        ImGui::TextDisabled("%s", (app.lang == Lang::PtBr)
+            ? "Navegador dual-screen nativo para BananaOS (RG DS / RG DS+)"
+            : "Native dual-screen browser for BananaOS (RG DS / RG DS+)");
+        ImGui::Spacing();
+        ImGui::Separator();
+        ImGui::Spacing();
+        ImGui::Text("Engine: WPE WebKit %u.%u.%u (%s)",
+                    webkit_get_major_version(), webkit_get_minor_version(), webkit_get_micro_version(),
+                    app.useEgl ? "HW EGL/DMA-BUF" : "SHM");
+        ImGui::Text("GPU: %s", app.glRendererStr.c_str());
+        ImGui::Text("Display: %dx%d (x2) | Scale: %.2fx", g_panelW, g_panelH, g_uiScale);
+        ImGui::Text("RAM: %zu MB", app.totalRamMb);
+        ImGui::EndChild();
+        ImGui::PopStyleColor();
+    }
+
+    ImGui::EndChild();
+}
+
+void DrawBottomScreen(AppState& app) {
+    if (app.cinemaMode) return; // Skip bottom UI work completely while bottom screen is off!
+
+    const auto& str = S(app.lang);
+    const auto& acc = kAccents[app.accentIdx];
+    const bool dark = app.isDarkUi();
+
+    ImGui::SetNextWindowPos(ImVec2(static_cast<float>(g_panelW), 0.0f));
+    ImGui::SetNextWindowSize(ImVec2(static_cast<float>(g_panelW), static_cast<float>(g_panelH)));
+
+    ImGuiWindowFlags flags = ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize |
+                             ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoCollapse |
+                             ImGuiWindowFlags_NoScrollbar;
+    ImGui::Begin("BottomScreen", nullptr, flags);
+
+    WebTab* tab = app.currentTab();
+    float navH = Sx(38.0f);
+
+    // Row 1: Navigation + Exact-Height URL Bar (with Zen glow progress) + Clear + GO + Star (aligned flush right!)
+    if (DrawGlassButton(app, "◀", ImVec2(Sx(36), navH)) && tab->webView && webkit_web_view_can_go_back(tab->webView)) {
+        webkit_web_view_go_back(tab->webView);
+    }
+    ImGui::SameLine(0.0f, Sx(5.0f));
+    if (DrawGlassButton(app, "▶", ImVec2(Sx(36), navH)) && tab->webView && webkit_web_view_can_go_forward(tab->webView)) {
+        webkit_web_view_go_forward(tab->webView);
+    }
+    ImGui::SameLine(0.0f, Sx(5.0f));
+    if (DrawGlassButton(app, "↻", ImVec2(Sx(36), navH)) && tab->webView) {
+        webkit_web_view_reload(tab->webView);
+    }
+    ImGui::SameLine(0.0f, Sx(6.0f));
+
+    // Exact dynamic calculation so right-most button (★) sits flush with the right margin!
+    const float clearW = Sx(34.0f);
+    const float goW = Sx(50.0f);
+    const float starW = Sx(38.0f);
+    const float rightGroupW = clearW + Sx(5.0f) + goW + Sx(5.0f) + starW;
+    float urlW = std::max(Sx(120.0f), ImGui::GetContentRegionAvail().x - rightGroupW - Sx(5.0f));
+
+    // Exact pixel-matched height with adjacent buttons!
+    float inputPadY = std::max(1.0f, (navH - ImGui::GetFontSize()) * 0.5f);
+    ImVec2 urlMin = ImGui::GetCursorScreenPos();
+    ImGui::SetNextItemWidth(urlW);
+    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(Sx(10.0f), inputPadY));
+    if (ImGui::InputText("##url", app.urlBuf, sizeof(app.urlBuf), ImGuiInputTextFlags_EnterReturnsTrue)) {
+        app.navigate(app.urlBuf);
+    }
+    if (ImGui::IsItemClicked() || ImGui::IsItemActivated()) {
+        app.typeToPage = false;
+        app.mode = DeckMode::Keyboard;
+    }
+    ImGui::PopStyleVar();
+
+    // Zen Browser-style translucent glow progress bar directly inside the URL bar!
+    if (tab->loading && tab->loadProgress > 0.01 && tab->loadProgress < 0.995) {
+        ImVec2 urlMax = ImGui::GetItemRectMax();
+        float progW = (urlMax.x - urlMin.x - 2.0f) * static_cast<float>(std::clamp(tab->loadProgress, 0.06, 1.0));
+        ImDrawList* dl = ImGui::GetWindowDrawList();
+        ImU32 colLeft  = ImGui::ColorConvertFloat4ToU32(ImVec4(acc.color.x, acc.color.y, acc.color.z, 0.05f));
+        ImU32 colRight = ImGui::ColorConvertFloat4ToU32(ImVec4(acc.color.x, acc.color.y, acc.color.z, 0.36f));
+        ImU32 colEdge  = ImGui::ColorConvertFloat4ToU32(ImVec4(acc.color.x, acc.color.y, acc.color.z, 0.92f));
+        dl->PushClipRect(ImVec2(urlMin.x + 1.0f, urlMin.y + 1.0f),
+                         ImVec2(urlMax.x - 1.0f, urlMax.y - 1.0f), true);
+        dl->AddRectFilledMultiColor(
+            ImVec2(urlMin.x + 1.0f, urlMin.y + 1.0f),
+            ImVec2(urlMin.x + 1.0f + progW, urlMax.y - 1.0f),
+            colLeft, colRight, colRight, colLeft
+        );
+        dl->AddRectFilled(
+            ImVec2(urlMin.x + 3.0f, urlMax.y - Sx(3.0f)),
+            ImVec2(urlMin.x + 1.0f + progW, urlMax.y - 1.0f),
+            colEdge, Sx(2.0f)
+        );
+        dl->PopClipRect();
+    }
+
+    ImGui::SameLine(0.0f, Sx(5.0f));
+    if (DrawGlassButton(app, "✕##clear_url", ImVec2(clearW, navH))) {
+        app.urlBuf[0] = '\0';
+        app.typeToPage = false;
+        app.mode = DeckMode::Keyboard;
+    }
+    ImGui::SameLine(0.0f, Sx(5.0f));
+    if (DrawGlassButton(app, str.goBtn, ImVec2(goW, navH), BtnStyle::Primary)) {
+        app.navigate(app.urlBuf);
+    }
+    ImGui::SameLine(0.0f, Sx(5.0f));
+    if (DrawGlassButton(app, "★", ImVec2(starW, navH))) {
+        bool exists = false;
+        for (const auto& b : app.bookmarks) {
+            if (b.url == tab->url) { exists = true; break; }
+        }
+        if (!exists && !tab->url.empty()) {
+            app.bookmarks.push_back({tab->title.empty() ? ExtractDomain(tab->url) : tab->title, tab->url});
+            app.saveBookmarks();
+        }
+        app.mode = DeckMode::Library;
+        app.libSub = LibrarySubTab::Bookmarks;
+    }
+
+    // Row 2: Zen-style Rounded Tabs with Favicons & Accent Glow Border + Touch Drag Scroll!
+    ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0, 0, 0, 0));
+    ImGui::BeginChild("TabsBar", ImVec2(0, Sx(46)), false, ImGuiWindowFlags_HorizontalScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
+    HandleTouchDragScroll(app, false, true);
+    const float tabH = Sx(40.0f);
+    for (int i = 0; i < static_cast<int>(app.tabs.size()); ++i) {
+        if (i > 0) ImGui::SameLine(0.0f, Sx(6.0f));
+        bool active = (i == app.activeTabIdx);
+
+        ImGui::PushID(app.tabs[i]->id);
+        ImVec2 pos = ImGui::GetCursorScreenPos();
+        float tabW = Sx(154.0f);
+
+        if (active) {
+            ImVec4 actBg = dark ? ImVec4(0.18f, 0.18f, 0.20f, 1.0f) : ImVec4(1.0f, 1.0f, 1.0f, 1.0f);
+            ImGui::PushStyleColor(ImGuiCol_Button, actBg);
+            ImGui::PushStyleColor(ImGuiCol_Border, acc.color);
+            ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 1.8f);
+        }
+
+        if (ImGui::Button("##tab_btn", ImVec2(tabW, tabH))) {
+            app.activeTabIdx = i;
+            app.syncUrlBuf();
+            app.updateTabActivityStates();
+            app.saveSession();
+        }
+
+        ImDrawList* dl = ImGui::GetWindowDrawList();
+        if (active) {
+            // Subtle Zen translucent accent gradient inside the active tab!
+            ImU32 gL = ImGui::ColorConvertFloat4ToU32(ImVec4(acc.color.x, acc.color.y, acc.color.z, dark ? 0.18f : 0.14f));
+            ImU32 gR = ImGui::ColorConvertFloat4ToU32(ImVec4(acc.colorSoft.x, acc.colorSoft.y, acc.colorSoft.z, dark ? 0.08f : 0.05f));
+            dl->PushClipRect(ImVec2(pos.x + 2.0f, pos.y + 2.0f), ImVec2(pos.x + tabW - 2.0f, pos.y + tabH - 2.0f), true);
+            dl->AddRectFilledMultiColor(
+                ImVec2(pos.x + 2.0f, pos.y + 2.0f),
+                ImVec2(pos.x + tabW - 2.0f, pos.y + tabH - 2.0f),
+                gL, gR, gR, gL
+            );
+            dl->PopClipRect();
+            ImGui::PopStyleVar();
+            ImGui::PopStyleColor(2);
+        }
+
+        DrawFaviconAt(app, dl, app.tabs[i]->url,
+                      ImVec2(pos.x + Sx(9.0f), pos.y + (tabH - Sx(20.0f)) * 0.5f), Sx(20.0f));
+        std::string rawLbl = app.tabs[i]->hibernated ? ("☾ " + app.tabs[i]->title) : app.tabs[i]->title;
+        std::string lbl = TruncateUtf8(rawLbl, 13);
+        ImVec2 ts = ImGui::CalcTextSize(lbl.c_str());
+        dl->AddText(ImVec2(pos.x + Sx(35.0f), pos.y + (tabH - ts.y) * 0.5f),
+                    ImGui::GetColorU32(active ? ImGuiCol_Text : ImGuiCol_TextDisabled), lbl.c_str());
+
+        if (app.tabs.size() > 1) {
+            ImGui::SameLine(0.0f, Sx(3.0f));
+            if (ImGui::Button("✕##close_tab", ImVec2(Sx(28.0f), tabH))) {
+                app.closeTab(i);
+                ImGui::PopID();
+                break;
+            }
+        }
+        ImGui::PopID();
+    }
+    ImGui::SameLine(0.0f, Sx(6.0f));
+    if (ImGui::Button("+##new_tab", ImVec2(Sx(40.0f), tabH))) {
+        app.newTab();
+    }
+    ImGui::EndChild();
+    ImGui::PopStyleColor();
+
+    // Row 3: Mode Switcher [Teclado] [Favoritos] [⚙]  +  Permanent Status Pill [🔋 85%  21:05]
+    const float row3H = Sx(35.0f);
+    const float gearW = Sx(44.0f);
+    const float statusPillW = (app.battery.percent >= 0) ? Sx(138.0f) : Sx(68.0f);
+    const float fullW = ImGui::GetContentRegionAvail().x;
+    const float modeW = (fullW - gearW - statusPillW - Sx(18.0f)) * 0.5f;
+
+    auto modeBtn = [&](const char* name, DeckMode m, float w) {
+        bool active = (app.mode == m);
+        if (DrawGlassButton(app, name, ImVec2(w, row3H), active ? BtnStyle::Primary : BtnStyle::Secondary)) {
+            app.mode = m;
+        }
+    };
+
+    modeBtn(str.tabKeyboard, DeckMode::Keyboard, modeW);
+    ImGui::SameLine(0.0f, Sx(6.0f));
+    modeBtn(str.tabLibrary, DeckMode::Library, modeW);
+    ImGui::SameLine(0.0f, Sx(6.0f));
+    modeBtn("⚙", DeckMode::Settings, gearW);
+
+    // Permanent Zen Status Pill (Drawn Battery Icon + % + Clock) always visible in every mode!
+    ImGui::SameLine(0.0f, Sx(6.0f));
+    {
+        ImVec2 p = ImGui::GetCursorScreenPos();
+        ImDrawList* dl = ImGui::GetWindowDrawList();
+        ImU32 pillBg = (app.theme == ThemeMode::PureBlack)
+                           ? IM_COL32(16, 16, 20, 255)
+                           : (dark ? IM_COL32(28, 28, 32, 255) : IM_COL32(255, 255, 255, 255));
+        ImU32 pillBorder = dark ? IM_COL32(255, 255, 255, 26) : IM_COL32(0, 0, 0, 28);
+        dl->AddRectFilled(p, ImVec2(p.x + statusPillW, p.y + row3H), pillBg, Sx(9.0f));
+        dl->AddRect(p, ImVec2(p.x + statusPillW, p.y + row3H), pillBorder, Sx(9.0f), 0, 1.0f);
+
+        ImU32 txtCol = ImGui::GetColorU32(ImGuiCol_Text);
+        float curX = p.x + Sx(10.0f);
+        if (app.battery.percent >= 0) {
+            float batW = Sx(22.0f), batH = Sx(12.0f);
+            DrawBatteryIcon(dl, ImVec2(curX, p.y + (row3H - batH) * 0.5f),
+                            batW, batH, app.battery.percent, app.battery.charging, dark);
+            curX += batW + Sx(5.0f);
+
+            char pctBuf[16];
+            std::snprintf(pctBuf, sizeof(pctBuf), "%d%%", app.battery.percent);
+            ImVec2 pctSz = ImGui::CalcTextSize(pctBuf);
+            dl->AddText(ImVec2(curX, p.y + (row3H - pctSz.y) * 0.5f), txtCol, pctBuf);
+            curX += pctSz.x + Sx(8.0f);
+
+            // Subtle vertical divider dot
+            dl->AddCircleFilled(ImVec2(curX, p.y + row3H * 0.5f), Sx(1.6f), ImGui::GetColorU32(ImGuiCol_TextDisabled));
+            curX += Sx(7.0f);
+        }
+
+        ImVec2 clkSz = ImGui::CalcTextSize(app.clockStr.c_str());
+        float clkX = (app.battery.percent >= 0) ? curX : (p.x + (statusPillW - clkSz.x) * 0.5f);
+        dl->AddText(ImVec2(clkX, p.y + (row3H - clkSz.y) * 0.5f), txtCol, app.clockStr.c_str());
+
+        ImGui::Dummy(ImVec2(statusPillW, row3H));
+    }
+
+    // Row 4: Dynamic Deck Area
+    ImGui::BeginChild("DeckArea", ImVec2(0, 0), true, ImGuiWindowFlags_NoScrollbar);
+    if (app.mode == DeckMode::Keyboard) DrawKeyboard(app);
+    else if (app.mode == DeckMode::Library) DrawLibrary(app);
+    else DrawSettings(app);
+    ImGui::EndChild();
+
+    ImGui::End();
+}
+
+void LoadFonts(AppState& app) {
+    ImGuiIO& io = ImGui::GetIO();
+    static ImVector<ImWchar> ranges;
+    ImFontGlyphRangesBuilder builder;
+    builder.AddRanges(io.Fonts->GetGlyphRangesDefault());
+    static const ImWchar kLatinExt[] = { 0x00A0, 0x00FF, 0 };
+    builder.AddRanges(kLatinExt);
+    builder.AddText("◀▶▲▼↻★⚙✕⌫⇧−+•…☾↓◈◎◆▣");
+    builder.BuildRanges(&ranges);
+
+    const char* regPath = "./fonts/DejaVuSans.ttf";
+    const char* boldPath = "./fonts/DejaVuSans-Bold.ttf";
+    if (fs::exists(regPath)) {
+        app.fontRegular = io.Fonts->AddFontFromFileTTF(regPath, Sx(16.0f), nullptr, ranges.Data);
+        if (fs::exists(boldPath)) {
+            app.fontBold = io.Fonts->AddFontFromFileTTF(boldPath, Sx(19.0f), nullptr, ranges.Data);
+            app.fontKeys = io.Fonts->AddFontFromFileTTF(boldPath, Sx(21.0f), nullptr, ranges.Data);
+        } else {
+            app.fontBold = app.fontRegular;
+            app.fontKeys = io.Fonts->AddFontFromFileTTF(regPath, Sx(21.0f), nullptr, ranges.Data);
+        }
+        io.FontDefault = app.fontRegular;
+    } else {
+        app.fontRegular = io.Fonts->AddFontDefault();
+        app.fontBold = app.fontRegular;
+        app.fontKeys = app.fontRegular;
+    }
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
+    std::setvbuf(stderr, nullptr, _IONBF, 0);
+    std::fprintf(stderr, "[banana] BananaBrowser %s starting...\n", kAppVersion);
+
+    bool headlessTest = (argc > 1 && std::strcmp(argv[1], "--headless-test") == 0);
+
+    wpe_loader_init("libWPEBackend-fdo-1.0.so.1");
+
+    AppState app;
+    app.dataDir = "./userdata";
+    app.favDir = "./userdata/favicons";
+    app.downloadDir = fs::exists("/data") ? "/data/Downloads" : "./userdata/downloads";
+    app.loadSettings();
+
+    std::string webDataDir = app.dataDir + "/webdata";
+    std::string webCacheDir = "/tmp/banana-browser-cache/webcache";
+    fs::create_directories(webDataDir);
+    fs::create_directories(webCacheDir);
+
+    auto initWebContext = [&]() {
+        // Adaptive MemoryPressureSettings: protects both 3 GB RG DS and 1 GB RG DS+ from OOM/swap
+        app.totalRamMb = GetTotalRamMb();
+        WebKitMemoryPressureSettings* mps = webkit_memory_pressure_settings_new();
+        unsigned int limitMb = (app.totalRamMb <= 1536) ? 512u : 1100u;
+        webkit_memory_pressure_settings_set_memory_limit(mps, limitMb);
+        webkit_memory_pressure_settings_set_strict_threshold(mps, 0.75);
+        webkit_memory_pressure_settings_set_conservative_threshold(mps, 0.50);
+        webkit_memory_pressure_settings_set_kill_threshold(mps, 0.0);
+        webkit_network_session_set_memory_pressure_settings(mps);
+        webkit_memory_pressure_settings_free(mps);
+        std::fprintf(stderr, "[mem] TotalRAM=%zuMB -> WebKit %u.%u.%u soft limit=%uMB\n",
+                     app.totalRamMb,
+                     webkit_get_major_version(), webkit_get_minor_version(), webkit_get_micro_version(),
+                     limitMb);
+
+        app.networkSession = webkit_network_session_new(webDataDir.c_str(), webCacheDir.c_str());
+        webkit_network_session_set_itp_enabled(app.networkSession, FALSE);
+        webkit_network_session_set_persistent_credential_storage_enabled(app.networkSession, TRUE);
+        app.dataManager = webkit_network_session_get_website_data_manager(app.networkSession);
+        WebKitCookieManager* cm = webkit_network_session_get_cookie_manager(app.networkSession);
+        if (cm) {
+            webkit_cookie_manager_set_persistent_storage(
+                cm,
+                (app.dataDir + "/cookies.sqlite").c_str(),
+                WEBKIT_COOKIE_PERSISTENT_STORAGE_SQLITE
+            );
+            webkit_cookie_manager_set_accept_policy(cm, WEBKIT_COOKIE_POLICY_ACCEPT_ALWAYS);
+        }
+        g_signal_connect(app.networkSession, "download-started", G_CALLBACK(OnDownloadStarted), &app);
+
+        app.webContext = webkit_web_context_new();
+        webkit_web_context_set_cache_model(app.webContext, WEBKIT_CACHE_MODEL_WEB_BROWSER);
+        app.applyWebContextLang();
+
+        app.contentManager = webkit_user_content_manager_new();
+        app.polyfillScript = webkit_user_script_new(
+            kPolyfillJs, WEBKIT_USER_CONTENT_INJECT_ALL_FRAMES,
+            WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_START, nullptr, nullptr
+        );
+        app.baseUxStyle = webkit_user_style_sheet_new(
+            kBaseUxCss, WEBKIT_USER_CONTENT_INJECT_ALL_FRAMES,
+            WEBKIT_USER_STYLE_LEVEL_USER, nullptr, nullptr
+        );
+        app.baseUxScript = webkit_user_script_new(
+            kBaseUxJs, WEBKIT_USER_CONTENT_INJECT_TOP_FRAME,
+            WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_END, nullptr, nullptr
+        );
+        app.liteModeStyle = webkit_user_style_sheet_new(
+            kLiteModeCss, WEBKIT_USER_CONTENT_INJECT_ALL_FRAMES,
+            WEBKIT_USER_STYLE_LEVEL_USER, nullptr, nullptr
+        );
+        app.imageOptScript = webkit_user_script_new(
+            kImageOptJs, WEBKIT_USER_CONTENT_INJECT_ALL_FRAMES,
+            WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_END, nullptr, nullptr
+        );
+        std::string ytJs480 = BuildYouTubeQualityJs(480);
+        std::string ytJs360 = BuildYouTubeQualityJs(360);
+        app.ytQualityScript480 = webkit_user_script_new(
+            ytJs480.c_str(), WEBKIT_USER_CONTENT_INJECT_ALL_FRAMES,
+            WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_START, nullptr, nullptr
+        );
+        app.ytQualityScript360 = webkit_user_script_new(
+            ytJs360.c_str(), WEBKIT_USER_CONTENT_INJECT_ALL_FRAMES,
+            WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_START, nullptr, nullptr
+        );
+        app.adBlockStyle = webkit_user_style_sheet_new(
+            kAdBlockCss, WEBKIT_USER_CONTENT_INJECT_ALL_FRAMES,
+            WEBKIT_USER_STYLE_LEVEL_USER, nullptr, nullptr
+        );
+        app.adBlockScript = webkit_user_script_new(
+            kAdBlockJs, WEBKIT_USER_CONTENT_INJECT_TOP_FRAME,
+            WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_END, nullptr, nullptr
+        );
+        app.filterStore = webkit_user_content_filter_store_new((app.dataDir + "/filters").c_str());
+        GBytes* ruleBytes = g_bytes_new_static(kAdBlockRulesJson, std::strlen(kAdBlockRulesJson));
+        webkit_user_content_filter_store_save(
+            app.filterStore, "banana-adblock-009", ruleBytes, nullptr,
+            +[](GObject* src, GAsyncResult* res, gpointer ud) {
+                auto* a = static_cast<AppState*>(ud);
+                GError* err = nullptr;
+                WebKitUserContentFilter* flt = webkit_user_content_filter_store_save_finish(
+                    WEBKIT_USER_CONTENT_FILTER_STORE(src), res, &err
+                );
+                if (flt) {
+                    a->adBlockFilter = flt;
+                    a->applyAdBlockState();
+                    std::fprintf(stderr, "[adblock] Native WebKit filter 0.0.9 compiled and active.\n");
+                } else if (err) {
+                    std::fprintf(stderr, "[adblock] Filter compile warning: %s\n", err->message);
+                    g_error_free(err);
+                }
+            },
+            &app
+        );
+        g_bytes_unref(ruleBytes);
+        app.applyAdBlockState();
+
+        app.soupSession = soup_session_new();
+        app.loadBookmarks();
+        app.loadHistory();
+    };
+
+    if (headlessTest) {
+        wpe_fdo_initialize_shm();
+        initWebContext();
+        const char* testUrl = (argc > 2 && argv[2][0]) ? argv[2] : "https://lite.duckduckgo.com";
+        std::fprintf(stderr, "[test] Running headless WPE WebKit %s self-test on %s...\n", kAppVersion, testUrl);
+        app.hasGl = false;
+        WebTab* t = app.newTab(testUrl);
+        int finishedWait = 0;
+        for (int i = 0; i < 4000; ++i) {
+            for (int gi = 0; gi < 8 && g_main_context_iteration(nullptr, FALSE); ++gi) {}
+            if (t->needsFrameComplete) {
+                t->needsFrameComplete = false;
+                wpe_view_backend_exportable_fdo_dispatch_frame_complete(t->exportable);
+            }
+            if (t->loadFinished) {
+                finishedWait++;
+                if (finishedWait > 150 && t->framesReceived >= 2) break;
+                if (finishedWait > 600) break;
+            }
+            usleep(10000);
+        }
+        std::fprintf(stderr, "[test] Result: title='%s' uri='%s' frames=%d loadFinished=%d zoom=%d cookies=%d session=%d\n",
+                     t->title.c_str(), t->url.c_str(), t->framesReceived, t->loadFinished ? 1 : 0,
+                     t->zoomPct,
+                     fs::exists(app.dataDir + "/cookies.sqlite") ? 1 : 0,
+                     fs::exists(app.dataDir + "/session.txt") ? 1 : 0);
+        int nonWhite = 0;
+        uint32_t firstPx = t->rgbaBuf.empty() ? 0 : t->rgbaBuf[0];
+        uint32_t midPx = t->rgbaBuf.size() > 10000 ? t->rgbaBuf[10000] : 0;
+        for (uint32_t p : t->rgbaBuf) {
+            if (p != 0xFFFFFFFFu && p != 0x00000000u) nonWhite++;
+        }
+        std::fprintf(stderr, "[test] Non-blank pixels in %dx%d frame: %d (px0=0x%08X mid=0x%08X)\n",
+                     g_panelW, g_panelH, nonWhite, firstPx, midPx);
+        return (t->loadFinished && t->framesReceived > 0 && nonWhite > 1000) ? 0 : 2;
+    }
+
+    if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMECONTROLLER | SDL_INIT_JOYSTICK) != 0) {
+        std::fprintf(stderr, "SDL_Init failed: %s\n", SDL_GetError());
+        return 1;
+    }
+
+    // Dynamic resolution detection (RG DS 1280x480, RG DS+ higher 4:3 panels)
+    SDL_Rect dispRect{};
+    if (SDL_GetDisplayBounds(0, &dispRect) == 0 && dispRect.w >= 640 && dispRect.h >= 480) {
+        g_totalW = dispRect.w;
+        g_panelH = dispRect.h;
+        g_panelW = dispRect.w / 2;
+        g_uiScale = static_cast<float>(g_panelH) / 480.0f;
+    }
+    std::fprintf(stderr, "[display] Dynamic geometry: total=%dx%d panel=%dx%d uiScale=%.2f\n",
+                 g_totalW, g_panelH, g_panelW, g_panelH, g_uiScale);
+
+    SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_ES);
+    SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 2);
+    SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 0);
+    SDL_GL_SetAttribute(SDL_GL_DOUBLEBUFFER, 1);
+
+    SDL_Window* window = SDL_CreateWindow(
+        "BananaBrowser",
+        SDL_WINDOWPOS_UNDEFINED, SDL_WINDOWPOS_UNDEFINED,
+        g_totalW, g_panelH,
+        SDL_WINDOW_OPENGL | SDL_WINDOW_SHOWN
+    );
+    if (!window) {
+        std::fprintf(stderr, "SDL_CreateWindow failed: %s\n", SDL_GetError());
+        SDL_Quit();
+        return 1;
+    }
+
+    SDL_GLContext gl_context = SDL_GL_CreateContext(window);
+    if (!gl_context) {
+        std::fprintf(stderr, "SDL_GL_CreateContext failed: %s\n", SDL_GetError());
+        SDL_DestroyWindow(window);
+        SDL_Quit();
+        return 1;
+    }
+    SDL_GL_MakeCurrent(window, gl_context);
+    SDL_GL_SetSwapInterval(1);
+
+    const char* glVendor = reinterpret_cast<const char*>(glGetString(GL_VENDOR));
+    const char* glRenderer = reinterpret_cast<const char*>(glGetString(GL_RENDERER));
+    const char* glExts = reinterpret_cast<const char*>(glGetString(GL_EXTENSIONS));
+    g_hasBgraExt = (glExts && std::strstr(glExts, "GL_EXT_texture_format_BGRA8888") != nullptr);
+    if (glRenderer) app.glRendererStr = glRenderer;
+    std::fprintf(stderr, "[gl] Vendor=%s | Renderer=%s | BGRA_EXT=%d\n",
+                 glVendor ? glVendor : "?", glRenderer ? glRenderer : "?", g_hasBgraExt ? 1 : 0);
+
+    EGLDisplay eglDpy = eglGetCurrentDisplay();
+    const char* eglExts = (eglDpy != EGL_NO_DISPLAY) ? eglQueryString(eglDpy, EGL_EXTENSIONS) : nullptr;
+    std::fprintf(stderr, "[egl] WL_bind=%d | dmabuf_import=%d\n",
+                 (eglExts && std::strstr(eglExts, "EGL_WL_bind_wayland_display")) ? 1 : 0,
+                 (eglExts && std::strstr(eglExts, "EGL_EXT_image_dma_buf_import")) ? 1 : 0);
+
+    g_glEGLImageTargetTexture2DOES = reinterpret_cast<PFNGLEGLIMAGETARGETTEXTURE2DOESPROC>(
+        eglGetProcAddress("glEGLImageTargetTexture2DOES")
+    );
+    const char* forceSw = std::getenv("BANANA_FORCE_SW");
+    if ((!forceSw || forceSw[0] != '1') &&
+        eglDpy != EGL_NO_DISPLAY &&
+        g_glEGLImageTargetTexture2DOES != nullptr &&
+        wpe_fdo_initialize_for_egl_display(eglDpy)) {
+        app.useEgl = true;
+        setenv("BANANA_USE_HW_GPU", "1", 1);
+        std::fprintf(stderr, "[wpe] Hardware EGL/DMA-BUF zero-copy mode ENABLED!\n");
+    } else {
+        app.useEgl = false;
+        unsetenv("BANANA_USE_HW_GPU");
+        wpe_fdo_initialize_shm();
+        std::fprintf(stderr, "[wpe] Using SHM software fallback mode.\n");
+    }
+
+    initWebContext();
+
+    std::vector<SDL_GameController*> pads;
+    std::vector<SDL_Joystick*> rawJoys;
+    std::unordered_map<SDL_JoystickID, bool> isManagedController;
+    for (int i = 0; i < SDL_NumJoysticks(); ++i) {
+        bool isGc = SDL_IsGameController(i);
+        const char* jname = SDL_JoystickNameForIndex(i);
+        if (isGc) {
+            if (auto* pad = SDL_GameControllerOpen(i)) {
+                pads.push_back(pad);
+                SDL_Joystick* j = SDL_GameControllerGetJoystick(pad);
+                if (j) isManagedController[SDL_JoystickInstanceID(j)] = true;
+                std::fprintf(stderr, "[pad] #%d GameController '%s'\n", i, jname ? jname : "?");
+            }
+        } else {
+            if (auto* joy = SDL_JoystickOpen(i)) {
+                rawJoys.push_back(joy);
+                std::fprintf(stderr, "[pad] #%d RawJoystick '%s' btns=%d axes=%d hats=%d\n",
+                             i, jname ? jname : "?",
+                             SDL_JoystickNumButtons(joy), SDL_JoystickNumAxes(joy), SDL_JoystickNumHats(joy));
+            }
+        }
+    }
+
+    IMGUI_CHECKVERSION();
+    ImGui::CreateContext();
+    ImGuiIO& io = ImGui::GetIO();
+    io.IniFilename = nullptr;
+    LoadFonts(app);
+    ApplyBananaTheme(app.theme, app.accentIdx);
+
+    ImGui_ImplSDL2_InitForOpenGL(window, gl_context);
+    ImGui_ImplOpenGL3_Init("#version 100");
+
+    std::vector<TouchDevice> touchDevs = OpenTouchDevices();
+
+    app.clockStr = GetClockText();
+    app.battery = ReadBatteryStatus();
+    app.lastSysPollMs = SDL_GetTicks();
+    app.lastActivityMs = SDL_GetTicks();
+    app.restoreSessionOrDefault();
+
+    uint32_t lastRenderMs = 0;
+    bool l2Held = false;
+    bool r2Held = false;
+
+    while (app.running) {
+        for (int gi = 0; gi < 12 && g_main_context_iteration(nullptr, FALSE); ++gi) {}
+        PollTouchDevices(touchDevs, app);
+
+        uint32_t now = SDL_GetTicks();
+
+        // Update clock, battery & background tab hibernation every 10 seconds
+        if (now - app.lastSysPollMs >= 10000) {
+            app.lastSysPollMs = now;
+            app.clockStr = GetClockText();
+            app.battery = ReadBatteryStatus();
+            app.hibernateInactiveTabs();
+        }
+
+        // Apply debounced zoom (single reflow after user finishes clicking -/+)
+        WebTab* curTab = app.currentTab();
+        if (curTab->zoomDirty && now >= curTab->zoomApplyAtMs) {
+            curTab->zoomDirty = false;
+            if (!app.isFullscreen && curTab->webView) {
+                webkit_web_view_set_zoom_level(curTab->webView, curTab->zoomPct / 100.0);
+            }
+        }
+
+        // Smartphone kinetic momentum scrolling on top screen
+        if (!app.topTouchActive && (std::abs(app.scrollVelX) > 0.6f || std::abs(app.scrollVelY) > 0.6f)) {
+            app.dispatchSmoothScroll(app.scrollVelX, app.scrollVelY);
+            app.scrollVelX *= 0.91f;
+            app.scrollVelY *= 0.91f;
+            if (std::abs(app.scrollVelX) <= 0.6f) app.scrollVelX = 0.0f;
+            if (std::abs(app.scrollVelY) <= 0.6f) app.scrollVelY = 0.0f;
+            app.lastActivityMs = now;
+        }
+
+        // Check L2 (Cinema Mode) and R2 (Video Aspect Ratio cycle) analog triggers
+        for (SDL_GameController* pad : pads) {
+            int lt = SDL_GameControllerGetAxis(pad, SDL_CONTROLLER_AXIS_TRIGGERLEFT);
+            bool ld = (lt > 16000);
+            if (ld && !l2Held) app.setCinemaMode(!app.cinemaMode);
+            l2Held = ld;
+
+            int rt = SDL_GameControllerGetAxis(pad, SDL_CONTROLLER_AXIS_TRIGGERRIGHT);
+            bool rd = (rt > 16000);
+            if (rd && !r2Held) app.cycleVideoAspect();
+            r2Held = rd;
+        }
+
+        SDL_Event event;
+        while (SDL_PollEvent(&event)) {
+            MarkUserActivity(app);
+            ImGui_ImplSDL2_ProcessEvent(&event);
+            if (event.type == SDL_QUIT) {
+                app.running = false;
+            } else if (event.type == SDL_KEYDOWN) {
+                if (event.key.keysym.sym == SDLK_ESCAPE) app.running = false;
+            } else if (event.type == SDL_CONTROLLERBUTTONDOWN) {
+                std::fprintf(stderr, "[pad] controller btn=%d\n", static_cast<int>(event.cbutton.button));
+                switch (event.cbutton.button) {
+                    case SDL_CONTROLLER_BUTTON_BACK:
+                        app.running = false;
+                        break;
+                    case SDL_CONTROLLER_BUTTON_Y:
+                        app.runPageJs(
+                            "(()=>{var v=document.querySelector('video');if(!v)return;if(v.paused)v.play();else v.pause();})();"
+                        );
+                        break;
+                    case SDL_CONTROLLER_BUTTON_X:
+                        app.toggleFullscreenNow();
+                        break;
+                    case SDL_CONTROLLER_BUTTON_B:
+                        if (app.isFullscreen) {
+                            app.exitFullscreenNow();
+                        } else if (app.currentTab()->webView && webkit_web_view_can_go_back(app.currentTab()->webView)) {
+                            webkit_web_view_go_back(app.currentTab()->webView);
+                        }
+                        break;
+                    case SDL_CONTROLLER_BUTTON_DPAD_LEFT:
+                        app.runPageJs("(()=>{var v=document.querySelector('video');if(v)v.currentTime=Math.max(0,v.currentTime-10);})();");
+                        break;
+                    case SDL_CONTROLLER_BUTTON_DPAD_RIGHT:
+                        app.runPageJs("(()=>{var v=document.querySelector('video');if(v)v.currentTime=Math.min(v.duration||1e9,v.currentTime+10);})();");
+                        break;
+                    case SDL_CONTROLLER_BUTTON_DPAD_UP:
+                        app.dispatchSmoothScroll(0.0, 120.0);
+                        break;
+                    case SDL_CONTROLLER_BUTTON_DPAD_DOWN:
+                        app.dispatchSmoothScroll(0.0, -120.0);
+                        break;
+                    case SDL_CONTROLLER_BUTTON_LEFTSHOULDER:
+                        app.activeTabIdx = (app.activeTabIdx - 1 + static_cast<int>(app.tabs.size())) % static_cast<int>(app.tabs.size());
+                        app.syncUrlBuf();
+                        app.updateTabActivityStates();
+                        app.saveSession();
+                        break;
+                    case SDL_CONTROLLER_BUTTON_RIGHTSHOULDER:
+                        app.activeTabIdx = (app.activeTabIdx + 1) % static_cast<int>(app.tabs.size());
+                        app.syncUrlBuf();
+                        app.updateTabActivityStates();
+                        app.saveSession();
+                        break;
+                    default:
+                        break;
+                }
+            } else if (event.type == SDL_JOYBUTTONDOWN && !isManagedController[event.jbutton.which]) {
+                // Direct fallback for BananaOS retrogame_joypad (Anbernic RG DS layout)
+                switch (event.jbutton.button) {
+                    case 0: // B (BTN_SOUTH)
+                        if (app.isFullscreen) app.exitFullscreenNow();
+                        else if (app.currentTab()->webView && webkit_web_view_can_go_back(app.currentTab()->webView)) {
+                            webkit_web_view_go_back(app.currentTab()->webView);
+                        }
+                        break;
+                    case 2: // X (BTN_NORTH)
+                        app.toggleFullscreenNow();
+                        break;
+                    case 3: // Y (BTN_WEST)
+                        app.runPageJs("(()=>{var v=document.querySelector('video');if(!v)return;if(v.paused)v.play();else v.pause();})();");
+                        break;
+                    case 4: // L1
+                        app.activeTabIdx = (app.activeTabIdx - 1 + static_cast<int>(app.tabs.size())) % static_cast<int>(app.tabs.size());
+                        app.syncUrlBuf(); app.updateTabActivityStates(); app.saveSession();
+                        break;
+                    case 5: // R1
+                        app.activeTabIdx = (app.activeTabIdx + 1) % static_cast<int>(app.tabs.size());
+                        app.syncUrlBuf(); app.updateTabActivityStates(); app.saveSession();
+                        break;
+                    case 6: // L2
+                        app.setCinemaMode(!app.cinemaMode);
+                        break;
+                    case 7: // R2
+                        app.cycleVideoAspect();
+                        break;
+                    case 8: // SELECT
+                        app.running = false;
+                        break;
+                    default:
+                        break;
+                }
+            } else if (event.type == SDL_JOYHATMOTION && !isManagedController[event.jhat.which]) {
+                Uint8 hv = event.jhat.value;
+                if (hv & SDL_HAT_UP) app.dispatchSmoothScroll(0.0, 120.0);
+                else if (hv & SDL_HAT_DOWN) app.dispatchSmoothScroll(0.0, -120.0);
+                else if (hv & SDL_HAT_LEFT) app.runPageJs("(()=>{var v=document.querySelector('video');if(v)v.currentTime=Math.max(0,v.currentTime-10);})();");
+                else if (hv & SDL_HAT_RIGHT) app.runPageJs("(()=>{var v=document.querySelector('video');if(v)v.currentTime=Math.min(v.duration||1e9,v.currentTime+10);})();");
+            }
+        }
+
+        // Idle battery-saving throttling
+        bool hasWebUpdate = curTab->texDirty || curTab->eglImgDirty || curTab->loading || (now < app.topToastUntil);
+        bool isIdle = (!hasWebUpdate && (now - app.lastActivityMs > 600));
+        if (isIdle && (now - lastRenderMs < 120)) {
+            SDL_Delay(16);
+            continue;
+        }
+        lastRenderMs = now;
+
+        app.uploadPendingFavicons();
+
+        int winW = g_totalW, winH = g_panelH;
+        SDL_GetWindowSize(window, &winW, &winH);
+
+        ImGui_ImplOpenGL3_NewFrame();
+        ImGui_ImplSDL2_NewFrame();
+        ImGui::NewFrame();
+
+        DrawTopScreen(app);
+        DrawBottomScreen(app);
+
+        ImGui::Render();
+        glViewport(0, 0, winW, winH);
+        glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+        glClear(GL_COLOR_BUFFER_BIT);
+        ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
+        SDL_GL_SwapWindow(window);
+
+        // VSync-paced frame_complete back to WPEWebProcess after buffer swap!
+        for (WebTab* t : app.tabs) {
+            if (t->needsFrameComplete && t->exportable) {
+                t->needsFrameComplete = false;
+                wpe_view_backend_exportable_fdo_dispatch_frame_complete(t->exportable);
+            }
+        }
+    }
+
+    if (app.cinemaMode) SetBottomBacklightPower(true);
+    app.saveSession();
+
+    for (auto& td : touchDevs) {
+        if (td.fd >= 0) ::close(td.fd);
+    }
+
+    for (WebTab* t : app.tabs) {
+        if (t->pendingEglImg) {
+            wpe_view_backend_exportable_fdo_egl_dispatch_release_exported_image(t->exportable, t->pendingEglImg);
+            t->pendingEglImg = nullptr;
+        }
+        if (t->currentEglImg) {
+            wpe_view_backend_exportable_fdo_egl_dispatch_release_exported_image(t->exportable, t->currentEglImg);
+            t->currentEglImg = nullptr;
+        }
+        if (t->webView) g_object_unref(t->webView);
+        if (t->texId) glDeleteTextures(1, &t->texId);
+        delete t;
+    }
+
+    for (int i = 0; i < 15; ++i) {
+        g_main_context_iteration(nullptr, FALSE);
+        usleep(10000);
+    }
+
+    for (auto& kv : app.favicons) {
+        if (kv.second.texId) glDeleteTextures(1, &kv.second.texId);
+    }
+    for (DownloadItem* d : app.downloads) delete d;
+
+    if (app.adBlockFilter) webkit_user_content_filter_unref(app.adBlockFilter);
+    if (app.polyfillScript) webkit_user_script_unref(app.polyfillScript);
+    if (app.baseUxStyle) webkit_user_style_sheet_unref(app.baseUxStyle);
+    if (app.baseUxScript) webkit_user_script_unref(app.baseUxScript);
+    if (app.liteModeStyle) webkit_user_style_sheet_unref(app.liteModeStyle);
+    if (app.imageOptScript) webkit_user_script_unref(app.imageOptScript);
+    if (app.ytQualityScript480) webkit_user_script_unref(app.ytQualityScript480);
+    if (app.ytQualityScript360) webkit_user_script_unref(app.ytQualityScript360);
+    if (app.adBlockStyle) webkit_user_style_sheet_unref(app.adBlockStyle);
+    if (app.adBlockScript) webkit_user_script_unref(app.adBlockScript);
+    if (app.filterStore) g_object_unref(app.filterStore);
+    if (app.contentManager) g_object_unref(app.contentManager);
+    if (app.soupSession) g_object_unref(app.soupSession);
+    if (app.webContext) g_object_unref(app.webContext);
+    if (app.networkSession) g_object_unref(app.networkSession);
+
+    ImGui_ImplOpenGL3_Shutdown();
+    ImGui_ImplSDL2_Shutdown();
+    ImGui::DestroyContext();
+    SDL_GL_DeleteContext(gl_context);
+    SDL_DestroyWindow(window);
+    SDL_Quit();
+    return 0;
+}

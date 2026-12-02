@@ -1,0 +1,10 @@
+# Build & packaged runtime artifacts (upload release ZIPs via GitHub Releases instead)
+build/
+build-arm64/
+dist/
+*.zip
+*.tar.gz
+banana_browser.log
+userdata/
+.DS_Store
+Thumbs.db

@@ -1,0 +1,1025 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>BananaBrowser — Protótipo Dual-Screen (RG DS 640×480)</title>
+  <style>
+    :root {
+      --bg-chassis: #181a20;
+      --bg-bezel: #0d0e12;
+      --accent: #f5c518; /* Banana yellow */
+      --accent-dim: #b58f0e;
+      --ui-bg: #1e222b;
+      --ui-surface: #282d39;
+      --ui-surface-hover: #343b4a;
+      --ui-border: #3a4152;
+      --text-main: #f0f2f5;
+      --text-muted: #9aa4b8;
+      --danger: #e5534b;
+    }
+
+    * {
+      box-sizing: border-box;
+      user-select: none;
+      -webkit-tap-highlight-color: transparent;
+    }
+
+    body {
+      margin: 0;
+      min-height: 100vh;
+      background: radial-gradient(circle at top, #232734 0%, #101217 100%);
+      color: var(--text-main);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      padding: 16px;
+      gap: 14px;
+    }
+
+    .header-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      width: 100%;
+      max-width: 700px;
+      font-size: 13px;
+      color: var(--text-muted);
+    }
+
+    .header-bar strong {
+      color: var(--accent);
+      font-size: 15px;
+    }
+
+    .scale-controls {
+      display: flex;
+      gap: 8px;
+      align-items: center;
+    }
+
+    .scale-btn {
+      background: var(--ui-surface);
+      border: 1px solid var(--ui-border);
+      color: var(--text-main);
+      padding: 4px 10px;
+      border-radius: 6px;
+      cursor: pointer;
+      font-size: 12px;
+    }
+
+    .scale-btn.active {
+      background: var(--accent);
+      color: #111;
+      border-color: var(--accent);
+      font-weight: 600;
+    }
+
+    /* Clamshell Shell */
+    .rgds-shell {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      background: var(--bg-chassis);
+      padding: 18px 22px;
+      border-radius: 24px;
+      border: 2px solid #2b303d;
+      box-shadow: 0 24px 60px rgba(0, 0, 0, 0.65);
+      transform-origin: top center;
+      transition: transform 0.2s ease;
+    }
+
+    .screen-bezel {
+      background: var(--bg-bezel);
+      padding: 10px;
+      border-radius: 10px;
+      border: 1px solid #252934;
+    }
+
+    .screen {
+      width: 640px;
+      height: 480px;
+      overflow: hidden;
+      position: relative;
+      background: #12141a;
+      border-radius: 4px;
+    }
+
+    /* Hinge */
+    .hinge {
+      width: 660px;
+      height: 22px;
+      margin: 8px 0;
+      background: linear-gradient(180deg, #111318 0%, #262a35 50%, #111318 100%);
+      border-radius: 10px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 0 18px;
+      font-size: 11px;
+      color: #6b7280;
+      letter-spacing: 0.5px;
+    }
+
+    .hinge-led {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: #22c55e;
+      box-shadow: 0 0 8px #22c55e;
+    }
+
+    /* ================= TOP SCREEN (WEB VIEWPORT) ================= */
+    #top-screen {
+      background: #ffffff;
+      color: #1a1d24;
+    }
+
+    .web-viewport {
+      width: 100%;
+      height: 100%;
+      overflow-y: auto;
+      padding: 20px 24px;
+      scroll-behavior: smooth;
+      position: relative;
+    }
+
+    .web-viewport::-webkit-scrollbar {
+      width: 6px;
+    }
+    .web-viewport::-webkit-scrollbar-thumb {
+      background: rgba(0, 0, 0, 0.25);
+      border-radius: 3px;
+    }
+
+    .web-status-pill {
+      position: absolute;
+      bottom: 8px;
+      right: 10px;
+      background: rgba(18, 20, 26, 0.82);
+      color: #f0f2f5;
+      font-size: 11px;
+      padding: 3px 8px;
+      border-radius: 999px;
+      pointer-events: none;
+      z-index: 20;
+    }
+
+    /* Virtual Cursor on Top Screen */
+    #virtual-cursor {
+      position: absolute;
+      width: 16px;
+      height: 16px;
+      border: 2px solid #111;
+      background: var(--accent);
+      border-radius: 50%;
+      pointer-events: none;
+      z-index: 50;
+      transform: translate(-50%, -50%);
+      box-shadow: 0 2px 6px rgba(0, 0, 0, 0.4);
+      left: 320px;
+      top: 240px;
+      transition: transform 0.08s ease;
+    }
+
+    #virtual-cursor.clicking {
+      transform: translate(-50%, -50%) scale(0.75);
+      background: #fff;
+    }
+
+    /* ================= BOTTOM SCREEN (CONTROL DECK) ================= */
+    #bottom-screen {
+      background: var(--ui-bg);
+      display: flex;
+      flex-direction: column;
+      padding: 8px;
+      gap: 7px;
+      font-size: 13px;
+    }
+
+    /* Row 1: Navigation + URL Bar */
+    .nav-bar {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      height: 40px;
+    }
+
+    .icon-btn {
+      width: 40px;
+      height: 40px;
+      border-radius: 8px;
+      border: 1px solid var(--ui-border);
+      background: var(--ui-surface);
+      color: var(--text-main);
+      font-size: 16px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      cursor: pointer;
+      flex-shrink: 0;
+    }
+
+    .icon-btn:hover, .icon-btn:active {
+      background: var(--ui-surface-hover);
+    }
+
+    .icon-btn:disabled {
+      opacity: 0.35;
+      cursor: default;
+    }
+
+    .url-box {
+      flex: 1;
+      height: 40px;
+      background: #12151c;
+      border: 1.5px solid var(--ui-border);
+      border-radius: 8px;
+      display: flex;
+      align-items: center;
+      padding: 0 10px;
+      gap: 6px;
+      cursor: text;
+    }
+
+    .url-box.focused {
+      border-color: var(--accent);
+    }
+
+    .url-input {
+      flex: 1;
+      background: transparent;
+      border: none;
+      outline: none;
+      color: var(--text-main);
+      font-size: 14px;
+      font-family: inherit;
+    }
+
+    .go-btn {
+      background: var(--accent);
+      color: #111;
+      border: none;
+      border-radius: 6px;
+      padding: 5px 10px;
+      font-weight: 700;
+      font-size: 12px;
+      cursor: pointer;
+    }
+
+    /* Row 2: Tabs */
+    .tabs-bar {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      height: 34px;
+      overflow-x: auto;
+    }
+
+    .tabs-bar::-webkit-scrollbar {
+      display: none;
+    }
+
+    .tab-pill {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      background: var(--ui-surface);
+      border: 1px solid var(--ui-border);
+      color: var(--text-muted);
+      padding: 0 10px;
+      height: 32px;
+      border-radius: 7px;
+      font-size: 12px;
+      cursor: pointer;
+      max-width: 170px;
+      flex-shrink: 0;
+    }
+
+    .tab-pill.active {
+      background: #303746;
+      border-color: var(--accent);
+      color: var(--text-main);
+      font-weight: 600;
+    }
+
+    .tab-title {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .tab-close {
+      font-size: 14px;
+      color: var(--text-muted);
+      padding: 0 2px;
+    }
+    .tab-close:hover {
+      color: var(--danger);
+    }
+
+    .new-tab-btn {
+      width: 32px;
+      height: 32px;
+      border-radius: 7px;
+      border: 1px dashed var(--ui-border);
+      background: transparent;
+      color: var(--text-main);
+      font-size: 18px;
+      cursor: pointer;
+      flex-shrink: 0;
+    }
+
+    /* Row 3: Mode Switcher */
+    .mode-bar {
+      display: flex;
+      gap: 6px;
+      height: 34px;
+    }
+
+    .mode-btn {
+      flex: 1;
+      background: var(--ui-surface);
+      border: 1px solid var(--ui-border);
+      color: var(--text-muted);
+      border-radius: 7px;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+    }
+
+    .mode-btn.active {
+      background: var(--accent);
+      color: #111;
+      border-color: var(--accent);
+    }
+
+    /* Row 4: Dynamic Deck Area */
+    .deck-area {
+      flex: 1;
+      background: #161921;
+      border: 1px solid var(--ui-border);
+      border-radius: 10px;
+      padding: 8px;
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+    }
+
+    /* Keyboard Panel */
+    .keyboard-panel {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      height: 100%;
+      justify-content: space-between;
+    }
+
+    .kb-row {
+      display: flex;
+      gap: 5px;
+      flex: 1;
+    }
+
+    .key {
+      flex: 1;
+      background: var(--ui-surface);
+      border: 1px solid var(--ui-border);
+      border-bottom: 3px solid #12141a;
+      border-radius: 6px;
+      color: var(--text-main);
+      font-size: 15px;
+      font-weight: 600;
+      cursor: pointer;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+
+    .key:active {
+      transform: translateY(1px);
+      background: var(--accent);
+      color: #111;
+    }
+
+    .key.fn {
+      background: #222733;
+      color: var(--accent);
+      font-size: 12px;
+      flex: 1.3;
+    }
+
+    .key.space {
+      flex: 3.5;
+      font-size: 12px;
+      color: var(--text-muted);
+    }
+
+    .key.enter {
+      background: var(--accent);
+      color: #111;
+      flex: 1.6;
+      font-size: 13px;
+    }
+
+    /* Trackpad Panel */
+    .trackpad-panel {
+      display: none;
+      height: 100%;
+      gap: 8px;
+    }
+
+    .trackpad-surface {
+      flex: 1;
+      background: #1d222c;
+      border: 1.5px dashed var(--ui-border);
+      border-radius: 10px;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      color: var(--text-muted);
+      font-size: 13px;
+      cursor: crosshair;
+      position: relative;
+    }
+
+    .trackpad-side {
+      width: 140px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+
+    .tp-btn {
+      flex: 1;
+      background: var(--ui-surface);
+      border: 1px solid var(--ui-border);
+      color: var(--text-main);
+      border-radius: 8px;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+
+    .tp-btn:active {
+      background: var(--accent);
+      color: #111;
+    }
+
+    /* Bookmarks Panel */
+    .bookmarks-panel {
+      display: none;
+      height: 100%;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 8px;
+      overflow-y: auto;
+    }
+
+    .bm-card {
+      background: var(--ui-surface);
+      border: 1px solid var(--ui-border);
+      border-radius: 8px;
+      padding: 10px;
+      display: flex;
+      flex-direction: column;
+      justify-content: center;
+      gap: 4px;
+      cursor: pointer;
+    }
+
+    .bm-card:hover {
+      border-color: var(--accent);
+      background: var(--ui-surface-hover);
+    }
+
+    .bm-card strong {
+      font-size: 13px;
+      color: var(--text-main);
+    }
+
+    .bm-card span {
+      font-size: 11px;
+      color: var(--text-muted);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    /* Physical Controls Legend */
+    .gamepad-legend {
+      max-width: 680px;
+      width: 100%;
+      background: rgba(255, 255, 255, 0.04);
+      border: 1px solid var(--ui-border);
+      border-radius: 10px;
+      padding: 10px 14px;
+      font-size: 12px;
+      color: var(--text-muted);
+      display: flex;
+      flex-wrap: wrap;
+      gap: 12px;
+      justify-content: center;
+    }
+
+    .gamepad-legend kbd {
+      background: var(--ui-surface);
+      border: 1px solid var(--ui-border);
+      color: var(--accent);
+      padding: 1px 6px;
+      border-radius: 4px;
+      font-family: monospace;
+    }
+
+    /* Mock Web Pages Styling */
+    .mock-page h1 { margin-top: 0; font-size: 22px; }
+    .mock-page p { line-height: 1.5; font-size: 14px; color: #374151; }
+    .mock-card {
+      background: #f3f4f6;
+      border: 1px solid #e5e7eb;
+      border-radius: 8px;
+      padding: 12px;
+      margin: 10px 0;
+    }
+    .mock-link {
+      color: #2563eb;
+      text-decoration: underline;
+      cursor: pointer;
+      font-weight: 500;
+    }
+  </style>
+</head>
+<body>
+
+  <div class="header-bar">
+    <div><strong>BananaBrowser</strong> — Protótipo Dual-Screen (640×480 + 640×480)</div>
+    <div class="scale-controls">
+      <span>Escala:</span>
+      <button class="scale-btn active" onclick="setScale(1, this)">1x (640×480)</button>
+      <button class="scale-btn" onclick="setScale(0.75, this)">0.75x</button>
+    </div>
+  </div>
+
+  <div class="rgds-shell" id="shell">
+    <!-- TOP SCREEN -->
+    <div class="screen-bezel">
+      <div class="screen" id="top-screen">
+        <div id="virtual-cursor"></div>
+        <div class="web-viewport" id="web-viewport">
+          <!-- Page content injected by JS -->
+        </div>
+        <div class="web-status-pill" id="zoom-pill">100%</div>
+      </div>
+    </div>
+
+    <!-- HINGE -->
+    <div class="hinge">
+      <span>ANBERNIC RG DS • BANANAOS</span>
+      <div class="hinge-led" title="Dual-Panel Zero-Copy Active"></div>
+      <span>640×960 SDL_BANANA_PANELS</span>
+    </div>
+
+    <!-- BOTTOM SCREEN -->
+    <div class="screen-bezel">
+      <div class="screen" id="bottom-screen">
+        <!-- Row 1: Nav + URL -->
+        <div class="nav-bar">
+          <button class="icon-btn" id="btn-back" onclick="goBack()" title="Voltar">◀</button>
+          <button class="icon-btn" id="btn-fwd" onclick="goForward()" title="Avançar">▶</button>
+          <button class="icon-btn" onclick="reloadPage()" title="Recarregar">↻</button>
+          <div class="url-box focused" id="url-box" onclick="focusUrl()">
+            <span style="color:#22c55e;font-size:12px;">🔒</span>
+            <input type="text" class="url-input" id="url-input" value="banana://home" onkeydown="handlePhysicalEnter(event)" />
+            <button class="go-btn" onclick="navigateFromInput()">IR</button>
+          </div>
+          <button class="icon-btn" onclick="bookmarkCurrent()" title="Favoritar">★</button>
+        </div>
+
+        <!-- Row 2: Tabs -->
+        <div class="tabs-bar" id="tabs-bar"></div>
+
+        <!-- Row 3: Mode Switcher -->
+        <div class="mode-bar">
+          <button class="mode-btn active" id="mode-kb" onclick="switchMode('keyboard')">⌨ Teclado</button>
+          <button class="mode-btn" id="mode-tp" onclick="switchMode('trackpad')">🖱 Trackpad & Scroll</button>
+          <button class="mode-btn" id="mode-bm" onclick="switchMode('bookmarks')">★ Favoritos</button>
+        </div>
+
+        <!-- Row 4: Dynamic Deck -->
+        <div class="deck-area">
+          <!-- Keyboard -->
+          <div class="keyboard-panel" id="panel-keyboard"></div>
+
+          <!-- Trackpad -->
+          <div class="trackpad-panel" id="panel-trackpad">
+            <div class="trackpad-surface" id="trackpad-surface">
+              <strong>Área de Trackpad</strong>
+              <span style="font-size:11px;margin-top:4px;">Arraste para mover o cursor na tela de cima • Toque para clicar</span>
+            </div>
+            <div class="trackpad-side">
+              <button class="tp-btn" onclick="scrollTopScreen(-140)">▲ Rolar Cima</button>
+              <button class="tp-btn" onclick="scrollTopScreen(140)">▼ Rolar Baixo</button>
+              <div style="display:flex;gap:6px;flex:1;">
+                <button class="tp-btn" onclick="changeZoom(-10)">−</button>
+                <button class="tp-btn" onclick="changeZoom(10)">+</button>
+              </div>
+              <button class="tp-btn" onclick="clickUnderCursor()" style="background:var(--accent);color:#111;">Clique (A)</button>
+            </div>
+          </div>
+
+          <!-- Bookmarks -->
+          <div class="bookmarks-panel" id="panel-bookmarks"></div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div class="gamepad-legend">
+    <span>Simular Controles RG DS no teclado do PC:</span>
+    <span><kbd>↑</kbd><kbd>↓</kbd> Rolar página</span>
+    <span><kbd>Alt</kbd>+<kbd>←</kbd>/<kbd>→</kbd> Trocar Aba</span>
+    <span><kbd>Tab</kbd> Alternar Teclado/Trackpad</span>
+  </div>
+
+  <script>
+    const PAGES = {
+      "banana://home": {
+        title: "Início • BananaBrowser",
+        html: `
+          <div class="mock-page">
+            <h1>🍌 BananaBrowser (RG DS)</h1>
+            <p>Navegador dual-screen nativo rodando sobre <strong>SDL_BANANA_PANELS</strong>. A página fica isolada na tela superior (640×480), enquanto teclado, abas e trackpad ficam na tela inferior.</p>
+            <div class="mock-card">
+              <strong>Links rápidos de teste:</strong><br><br>
+              • <span class="mock-link" onclick="navigate('https://github.com/JorreFog/BananaLinux')">GitHub: JorreFog/BananaLinux</span><br><br>
+              • <span class="mock-link" onclick="navigate('https://pt.wikipedia.org/wiki/Nintendo_DS')">Wikipédia: Nintendo DS</span><br><br>
+              • <span class="mock-link" onclick="navigate('https://retroachievements.org')">RetroAchievements</span>
+            </div>
+            <p>Use o modo <strong>Trackpad</strong> embaixo ou as setas <kbd>↑</kbd> <kbd>↓</kbd> do seu teclado para testar a rolagem da tela superior.</p>
+            <p style="margin-top:40px;color:#9ca3af;">Fim da página inicial — role para cima para voltar.</p>
+          </div>
+        `
+      },
+      "https://github.com/JorreFog/BananaLinux": {
+        title: "JorreFog/BananaLinux",
+        html: `
+          <div class="mock-page">
+            <h1>JorreFog / BananaLinux</h1>
+            <p>Custom Buildroot Linux OS para <strong>Anbernic RG DS</strong> e <strong>RG DS Plus</strong>.</p>
+            <div class="mock-card">
+              <strong>Stack Gráfico:</strong><br>
+              • Kernel Linux + suporte ROCKNIX (RK3568 / Mali-G52)<br>
+              • SDL2 com <code>SDL_BANANA_PANELS</code> (zero-copy CRTC)<br>
+              • App Store integrada + PortMaster
+            </div>
+            <p><span class="mock-link" onclick="navigate('banana://home')">← Voltar para Início</span></p>
+          </div>
+        `
+      },
+      "https://pt.wikipedia.org/wiki/Nintendo_DS": {
+        title: "Nintendo DS — Wikipédia",
+        html: `
+          <div class="mock-page">
+            <h1>Nintendo DS</h1>
+            <p>O Nintendo DS é um console portátil de duas telas lançado em 2004. Em 2007 ganhou o <em>Nintendo DS Browser</em> desenvolvido em parceria com a Opera Software, que popularizou a navegação com página em uma tela e controles/teclado na outra.</p>
+            <div class="mock-card">
+              <strong>Por que o formato funciona tão bem em 640×480?</strong><br>
+              Em telas 4:3 de 4 polegadas, manter a barra de URL e o teclado na tela inferior libera 100% da tela superior para leitura limpa.
+            </div>
+            <p><span class="mock-link" onclick="navigate('banana://home')">← Voltar para Início</span></p>
+          </div>
+        `
+      },
+      "https://retroachievements.org": {
+        title: "RetroAchievements",
+        html: `
+          <div class="mock-page">
+            <h1>🏆 RetroAchievements</h1>
+            <p>Consulte guias e conquistas dos seus jogos de DS e GBA sem precisar sair do console.</p>
+            <div class="mock-card">
+              <strong>Dica de UX:</strong> Você pode deixar uma aba aberta com o guia do jogo e alternar rapidamente pelos botões L/R.
+            </div>
+            <p><span class="mock-link" onclick="navigate('banana://home')">← Voltar para Início</span></p>
+          </div>
+        `
+      }
+    };
+
+    let bookmarks = [
+      { title: "Início", url: "banana://home" },
+      { title: "BananaLinux GitHub", url: "https://github.com/JorreFog/BananaLinux" },
+      { title: "Wikipédia: DS", url: "https://pt.wikipedia.org/wiki/Nintendo_DS" },
+      { title: "RetroAchievements", url: "https://retroachievements.org" }
+    ];
+
+    let tabs = [
+      { id: 1, url: "banana://home", history: ["banana://home"], histIdx: 0, zoom: 100 },
+      { id: 2, url: "https://github.com/JorreFog/BananaLinux", history: ["https://github.com/JorreFog/BananaLinux"], histIdx: 0, zoom: 100 }
+    ];
+    let activeTabId = 1;
+    let nextTabId = 3;
+    let currentMode = "keyboard";
+    let kbLayer = "alpha"; // 'alpha' | 'sym'
+    let shiftOn = false;
+
+    const KB_ALPHA = [
+      ["q","w","e","r","t","y","u","i","o","p"],
+      ["a","s","d","f","g","h","j","k","l","⌫"],
+      ["⇧","z","x","c","v","b","n","m",".","/"],
+      ["123","https://","Espaço",".com","IR"]
+    ];
+
+    const KB_SYM = [
+      ["1","2","3","4","5","6","7","8","9","0"],
+      ["@","#","$","%","&","-","_","=","+","⌫"],
+      ["!", "?", ":", ";", "(", ")", "[", "]", ".", "/"],
+      ["ABC","www.","Espaço",".org","IR"]
+    ];
+
+    function getActiveTab() {
+      return tabs.find(t => t.id === activeTabId);
+    }
+
+    function renderTopScreen() {
+      const tab = getActiveTab();
+      const vp = document.getElementById("web-viewport");
+      const page = PAGES[tab.url];
+      if (page) {
+        vp.innerHTML = page.html;
+      } else {
+        vp.innerHTML = `
+          <div class="mock-page">
+            <h1>🌐 ${escapeHtml(tab.url)}</h1>
+            <p>Simulação de carregamento para <strong>${escapeHtml(tab.url)}</strong>.</p>
+            <div class="mock-card">
+              No build real com <strong>WPE WebKit</strong>, esta tela renderiza a página HTML5/JS real em textura OpenGL ES (640×480).
+            </div>
+            <p><span class="mock-link" onclick="navigate('banana://home')">← Voltar para Início</span></p>
+          </div>
+        `;
+      }
+      vp.style.zoom = (tab.zoom / 100);
+      document.getElementById("zoom-pill").textContent = `${tab.zoom}%`;
+      document.getElementById("url-input").value = tab.url;
+      document.getElementById("btn-back").disabled = tab.histIdx <= 0;
+      document.getElementById("btn-fwd").disabled = tab.histIdx >= tab.history.length - 1;
+    }
+
+    function renderTabs() {
+      const bar = document.getElementById("tabs-bar");
+      bar.innerHTML = "";
+      tabs.forEach(tab => {
+        const title = (PAGES[tab.url]?.title) || tab.url.replace(/^https?:\/\//, "");
+        const el = document.createElement("div");
+        el.className = "tab-pill" + (tab.id === activeTabId ? " active" : "");
+        el.onclick = () => { activeTabId = tab.id; renderAll(); };
+        el.innerHTML = `<span class="tab-title">${escapeHtml(title)}</span>` +
+          (tabs.length > 1 ? `<span class="tab-close" onclick="closeTab(event, ${tab.id})">×</span>` : "");
+        bar.appendChild(el);
+      });
+      const addBtn = document.createElement("button");
+      addBtn.className = "new-tab-btn";
+      addBtn.textContent = "+";
+      addBtn.onclick = createNewTab;
+      bar.appendChild(addBtn);
+    }
+
+    function renderKeyboard() {
+      const panel = document.getElementById("panel-keyboard");
+      panel.innerHTML = "";
+      const layout = kbLayer === "alpha" ? KB_ALPHA : KB_SYM;
+      layout.forEach(row => {
+        const rowEl = document.createElement("div");
+        rowEl.className = "kb-row";
+        row.forEach(k => {
+          const btn = document.createElement("button");
+          btn.className = "key";
+          let label = k;
+          if (k === "⇧" || k === "⌫" || k === "123" || k === "ABC" || k === "https://" || k === "www." || k === ".com" || k === ".org") {
+            btn.classList.add("fn");
+          } else if (k === "Espaço") {
+            btn.classList.add("space");
+          } else if (k === "IR") {
+            btn.classList.add("enter");
+          } else if (shiftOn && kbLayer === "alpha" && k.length === 1) {
+            label = k.toUpperCase();
+          }
+          btn.textContent = label;
+          btn.onclick = () => handleVirtualKey(k);
+          rowEl.appendChild(btn);
+        });
+        panel.appendChild(rowEl);
+      });
+    }
+
+    function renderBookmarks() {
+      const panel = document.getElementById("panel-bookmarks");
+      panel.innerHTML = "";
+      bookmarks.forEach(b => {
+        const card = document.createElement("div");
+        card.className = "bm-card";
+        card.onclick = () => { navigate(b.url); switchMode("trackpad"); };
+        card.innerHTML = `<strong>★ ${escapeHtml(b.title)}</strong><span>${escapeHtml(b.url)}</span>`;
+        panel.appendChild(card);
+      });
+    }
+
+    function handleVirtualKey(k) {
+      const input = document.getElementById("url-input");
+      if (k === "⌫") {
+        input.value = input.value.slice(0, -1);
+      } else if (k === "⇧") {
+        shiftOn = !shiftOn;
+        renderKeyboard();
+      } else if (k === "123") {
+        kbLayer = "sym";
+        renderKeyboard();
+      } else if (k === "ABC") {
+        kbLayer = "alpha";
+        renderKeyboard();
+      } else if (k === "Espaço") {
+        input.value += " ";
+      } else if (k === "IR") {
+        navigateFromInput();
+      } else {
+        const char = (shiftOn && kbLayer === "alpha" && k.length === 1) ? k.toUpperCase() : k;
+        input.value += char;
+        if (shiftOn) { shiftOn = false; renderKeyboard(); }
+      }
+      input.focus();
+    }
+
+    function navigate(url) {
+      const tab = getActiveTab();
+      let cleanUrl = url.trim();
+      if (!cleanUrl) return;
+      if (!cleanUrl.startsWith("http://") && !cleanUrl.startsWith("https://") && !cleanUrl.startsWith("banana://")) {
+        cleanUrl = "https://" + cleanUrl;
+      }
+      tab.history = tab.history.slice(0, tab.histIdx + 1);
+      tab.history.push(cleanUrl);
+      tab.histIdx = tab.history.length - 1;
+      tab.url = cleanUrl;
+      renderAll();
+    }
+
+    function navigateFromInput() {
+      navigate(document.getElementById("url-input").value);
+    }
+
+    function handlePhysicalEnter(e) {
+      if (e.key === "Enter") navigateFromInput();
+    }
+
+    function goBack() {
+      const tab = getActiveTab();
+      if (tab.histIdx > 0) {
+        tab.histIdx--;
+        tab.url = tab.history[tab.histIdx];
+        renderAll();
+      }
+    }
+
+    function goForward() {
+      const tab = getActiveTab();
+      if (tab.histIdx < tab.history.length - 1) {
+        tab.histIdx++;
+        tab.url = tab.history[tab.histIdx];
+        renderAll();
+      }
+    }
+
+    function reloadPage() {
+      renderTopScreen();
+    }
+
+    function createNewTab() {
+      const tab = { id: nextTabId++, url: "banana://home", history: ["banana://home"], histIdx: 0, zoom: 100 };
+      tabs.push(tab);
+      activeTabId = tab.id;
+      renderAll();
+    }
+
+    function closeTab(e, id) {
+      e.stopPropagation();
+      if (tabs.length <= 1) return;
+      const idx = tabs.findIndex(t => t.id === id);
+      tabs.splice(idx, 1);
+      if (activeTabId === id) {
+        activeTabId = tabs[Math.max(0, idx - 1)].id;
+      }
+      renderAll();
+    }
+
+    function bookmarkCurrent() {
+      const tab = getActiveTab();
+      if (!bookmarks.some(b => b.url === tab.url)) {
+        bookmarks.push({ title: PAGES[tab.url]?.title || tab.url, url: tab.url });
+        renderBookmarks();
+      }
+      switchMode("bookmarks");
+    }
+
+    function switchMode(mode) {
+      currentMode = mode;
+      document.getElementById("panel-keyboard").style.display = mode === "keyboard" ? "flex" : "none";
+      document.getElementById("panel-trackpad").style.display = mode === "trackpad" ? "flex" : "none";
+      document.getElementById("panel-bookmarks").style.display = mode === "bookmarks" ? "grid" : "none";
+      document.getElementById("mode-kb").classList.toggle("active", mode === "keyboard");
+      document.getElementById("mode-tp").classList.toggle("active", mode === "trackpad");
+      document.getElementById("mode-bm").classList.toggle("active", mode === "bookmarks");
+    }
+
+    function focusUrl() {
+      document.getElementById("url-input").focus();
+      switchMode("keyboard");
+    }
+
+    function scrollTopScreen(delta) {
+      document.getElementById("web-viewport").scrollBy({ top: delta, behavior: "smooth" });
+    }
+
+    function changeZoom(delta) {
+      const tab = getActiveTab();
+      tab.zoom = Math.min(180, Math.max(60, tab.zoom + delta));
+      renderTopScreen();
+    }
+
+    function setScale(s, btn) {
+      document.getElementById("shell").style.transform = `scale(${s})`;
+      document.querySelectorAll(".scale-btn").forEach(b => b.classList.remove("active"));
+      btn.classList.add("active");
+    }
+
+    /* Trackpad cursor control */
+    let cursorX = 320, cursorY = 240;
+    let tpDragging = false, lastTpX = 0, lastTpY = 0;
+    const tpSurface = document.getElementById("trackpad-surface");
+    const cursorEl = document.getElementById("virtual-cursor");
+
+    tpSurface.addEventListener("pointerdown", e => {
+      tpDragging = true;
+      lastTpX = e.clientX;
+      lastTpY = e.clientY;
+    });
+
+    window.addEventListener("pointermove", e => {
+      if (!tpDragging) return;
+      const dx = (e.clientX - lastTpX) * 1.5;
+      const dy = (e.clientY - lastTpY) * 1.5;
+      lastTpX = e.clientX;
+      lastTpY = e.clientY;
+      cursorX = Math.max(0, Math.min(640, cursorX + dx));
+      cursorY = Math.max(0, Math.min(480, cursorY + dy));
+      cursorEl.style.left = cursorX + "px";
+      cursorEl.style.top = cursorY + "px";
+    });
+
+    window.addEventListener("pointerup", () => { tpDragging = false; });
+
+    function clickUnderCursor() {
+      cursorEl.classList.add("clicking");
+      setTimeout(() => cursorEl.classList.remove("clicking"), 120);
+      const topRect = document.getElementById("top-screen").getBoundingClientRect();
+      const target = document.elementFromPoint(topRect.left + cursorX, topRect.top + cursorY);
+      if (target && target !== cursorEl) target.click();
+    }
+
+    /* Keyboard shortcuts simulating RG DS buttons */
+    window.addEventListener("keydown", e => {
+      if (document.activeElement === document.getElementById("url-input")) return;
+      if (e.key === "ArrowDown") { e.preventDefault(); scrollTopScreen(120); }
+      if (e.key === "ArrowUp") { e.preventDefault(); scrollTopScreen(-120); }
+      if (e.key === "Tab") {
+        e.preventDefault();
+        switchMode(currentMode === "keyboard" ? "trackpad" : "keyboard");
+      }
+      if (e.altKey && (e.key === "ArrowRight" || e.key === "ArrowLeft")) {
+        e.preventDefault();
+        const idx = tabs.findIndex(t => t.id === activeTabId);
+        const next = e.key === "ArrowRight" ? (idx + 1) % tabs.length : (idx - 1 + tabs.length) % tabs.length;
+        activeTabId = tabs[next].id;
+        renderAll();
+      }
+    });
+
+    function escapeHtml(str) {
+      return str.replace(/[&<>"']/g, m => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;" }[m]));
+    }
+
+    function renderAll() {
+      renderTopScreen();
+      renderTabs();
+      renderKeyboard();
+      renderBookmarks();
+    }
+
+    renderAll();
+  </script>
+</body>
+</html>
