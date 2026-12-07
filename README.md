@@ -25,7 +25,7 @@ Native dual-screen web browser built for **BananaOS** on the **Anbernic RG DS** 
 | **◀ / ▶** | Seek video −10s / +10s (or adjust values in menus) |
 | **▲ / ▼** | Scroll page up / down (or navigate menus) |
 | **L1 / R1** | Switch open tabs |
-| **L2** | Toggle Cinema Mode (bottom screen off / on) |
+| **L2** | Bbottom screen off / on |
 | **R2** | Cycle fullscreen aspect ratio |
 | **START** | Open / close Settings |
 | **SELECT** | Save session & exit |
