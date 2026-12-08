@@ -135,7 +135,11 @@ export __EGL_VENDOR_LIBRARY_DIRS="\$DIR/egl_vendor.d"
 export EGL_LOG_LEVEL=fatal
 if [ "\$BANANA_USE_HW_GPU" = "1" ] && [ -e /dev/dri/renderD128 ]; then
   unset LIBGL_ALWAYS_SOFTWARE
-  unset WEBKIT_DISABLE_DMABUF_RENDERER
+  if [ "\$BANANA_LOW_RAM" = "1" ]; then
+    export WEBKIT_DISABLE_DMABUF_RENDERER=1
+  else
+    unset WEBKIT_DISABLE_DMABUF_RENDERER
+  fi
 else
   export LIBGL_ALWAYS_SOFTWARE=1
   export WEBKIT_DISABLE_DMABUF_RENDERER=1
