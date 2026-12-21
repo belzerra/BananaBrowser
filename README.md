@@ -1,31 +1,34 @@
 # 🍌 BananaBrowser
 
-Native dual-screen web browser built for **BananaOS** on the **Anbernic RG DS** (with a low-RAM mode for the **RG DS+**).
+Native dual-screen web browser built for **BananaOS** on the **Anbernic RG DS** and **RG DS+**.
 
-- **Top Screen:** Hardware-accelerated web rendering (WPE WebKit) with smooth touch scrolling, fullscreen video, ALSA audio, and microphone permission support (`getUserMedia`).
-- **Bottom Screen:** Native **BananaOS-styled** touch & gamepad interface using the system `PixelifySans` font, featuring a compact URL bar, tabs with favicons, direct Bookmarks / History / Downloads buttons, live performance monitor (CPU, GPU, RAM in MB, SD), on-screen keyboard, and Settings.
+- **Top Screen:** Hardware-accelerated web rendering (WPE WebKit + Mali-G52 Panfrost via DMA-BUF, with automatic SHM fallback) with smooth touch scrolling, fullscreen video, ALSA audio, and microphone permission support (`getUserMedia`).
+- **Bottom Screen:** Native dual-screen (`DUAL-KMSDRM`) touch & gamepad interface featuring a compact URL bar, tabs with favicons, Bookmarks / History / Downloads, live performance monitor (optional, in Debug), on-screen keyboard, and dual-screen Settings.
 
 ## ✨ Highlights
 
 - **Modern Web Support:** Works with YouTube, Discord, Telegram Web, RetroAchievements, and modern web apps.
-- **Native BananaOS Look & Feel:** Tactile beveled buttons, matching system typography (`PixelifySans`), 3 themes, 8 accent colors, and **Português (BR) / English** UI.
-- **Custom Start Page:** Greeting, integrated search bar, profile avatar, and quick bookmark cards.
-- **Media & Comfort:** Built-in ad blocker, audio playback and microphone input support, fullscreen aspect ratios (`Fit`, `14:9`, `Crop`, `Stretch`), Cinema Mode (turns off the bottom screen), and configurable bottom screen auto-off.
-- **Optimized for Handhelds:** Dynamic CPU/GPU scaling for better battery life on the 3 GB RG DS, plus a dedicated **1 GB Low-RAM Mode** in **Settings > General** (ZRAM support, stricter memory limits, media preload limiting, and aggressive cache/tab hibernation) to help prevent crashes on the **RG DS+**.
+- **Dual-Screen UI & Themes:** Rounded interface with switches, 3 themes, 8 accent colors, adaptive page tinting, and **6 languages** (Português BR, English, Español, Русский, Français, Deutsch).
+- **Custom Start Page & Welcome Guide:** Guided first-run setup plus a 3×3 bookmark grid navigable with D-Pad or left stick.
+- **Media & Comfort:** Built-in ad blocker, Reading Mode (also available per bookmark), fullscreen aspect ratios (`Fit`, `14:9`, `Crop`, `Stretch`), screen-off mode (`L2`), and configurable bottom screen auto-off.
+- **Optimized for RG DS & RG DS+:** Automatic memory profile detection (`3GB-RGDS` vs. `1GB-RGDS+`) with strict cache limits and aggressive tab hibernation to keep RAM healthy on 1 GB devices.
 - **Persistent User Data:** Saves logins, open tabs/sessions, bookmarks, history, and settings locally in `userdata/`.
 
-## 🎮 Controls (Anbernic RG DS)
+## 🎮 Controls (Anbernic RG DS / RG DS+)
 
 | Button | Action |
 | :--- | :--- |
-| **A** | Confirm / Change option (in menus) |
-| **B** | Exit Fullscreen / Go Back (or return to Page while typing URL) |
+| **Left Stick** | Move virtual cursor (top screen) |
+| **Right Stick** | Smooth scroll page |
+| **A / L3** | Click at cursor / Confirm |
+| **B** | Exit Fullscreen / Go Back |
 | **X** | Toggle Fullscreen (or `Shift` while typing URL) |
 | **Y** | Play / Pause video (or `Space` while typing URL) |
 | **◀ / ▶** | Seek video −10s / +10s (or adjust values in menus) |
 | **▲ / ▼** | Scroll page up / down (or navigate menus) |
 | **L1 / R1** | Switch open tabs |
-| **L2** | Bbottom screen off / on |
+| **L1 + R1** | Swap screens (Web on bottom with direct touch / UI on top with buttons) |
+| **L2** | Turn off bottom screen |
 | **R2** | Cycle fullscreen aspect ratio |
 | **START** | Open / close Settings |
 | **SELECT** | Save session & exit |
@@ -33,7 +36,7 @@ Native dual-screen web browser built for **BananaOS** on the **Anbernic RG DS** 
 ## 📦 Installation
 
 1. Download the latest `BananaBrowser-x.x.x-RGDS.zip` from [Releases](https://github.com/belzerra/BananaBrowser/releases).
-2. Extract it directly into `/roms/ports/` on your BananaOS SD card so you have `/roms/ports/BananaBrowser.sh` and `/roms/ports/BananaBrowser/`.
+2. Extract it directly into `/data/roms/ports/` on your BananaOS SD card so you have `/data/roms/ports/BananaBrowser.sh` and `/data/roms/ports/BananaBrowser/`.
 3. Launch **BananaBrowser** from the **Ports** menu.
 
-*(Updating: overwrite `/roms/ports/BananaBrowser/` and `/roms/ports/BananaBrowser.sh` while keeping your `userdata/` folder to preserve logins, bookmarks, and settings.)*
+*(Updating: overwrite `/data/roms/ports/BananaBrowser/` and `/data/roms/ports/BananaBrowser.sh` while keeping your `userdata/` folder to preserve logins, bookmarks, and settings.)*
