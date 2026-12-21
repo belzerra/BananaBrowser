@@ -1,8 +1,8 @@
 #!/bin/sh
 set -e
 
-rm -rf /out/lib /out/lib-wpe-mesa /out/dri /out/gbm /out/egl_vendor.d /out/wpe-exec /out/gio-modules /out/fonts /out/fontconfig /out/xkb /out/mime /out/glib-schemas /out/gstreamer-1.0 /out/gdk-pixbuf-loaders /out/gst-plugin-scanner /out/BananaBrowse
-mkdir -p /out/lib /out/lib-wpe-mesa /out/dri /out/gbm /out/egl_vendor.d /out/wpe-exec /out/gio-modules /out/fonts /out/fontconfig/conf.d /out/xkb /out/mime /out/glib-schemas /out/gstreamer-1.0 /out/gdk-pixbuf-loaders
+rm -rf /out/lib /out/wpe-exec /out/gio-modules /out/fonts /out/fontconfig /out/xkb /out/mime /out/glib-schemas /out/gstreamer-1.0 /out/gdk-pixbuf-loaders /out/gst-plugin-scanner /out/BananaBrowse
+mkdir -p /out/lib /out/wpe-exec /out/gio-modules /out/fonts /out/fontconfig/conf.d /out/xkb /out/mime /out/glib-schemas /out/gstreamer-1.0 /out/gdk-pixbuf-loaders
 
 rm -f /out/BananaBrowser
 cp /work/build-arm64/BananaBrowser /out/BananaBrowser
@@ -11,6 +11,7 @@ rm -f /out/wpe-exec/MiniBrowser
 cp -a /usr/lib/aarch64-linux-gnu/gio/modules/. /out/gio-modules/ 2>/dev/null || true
 cp -L /etc/ssl/certs/ca-certificates.crt /out/ca-certificates.crt
 cp -a /usr/share/fonts/truetype/dejavu/*.ttf /out/fonts/ 2>/dev/null || true
+cp -a /work/fonts/*.ttf /out/fonts/ 2>/dev/null || true
 for fc in /etc/fonts/conf.d/*.conf; do
   [ -e "$fc" ] || continue
   bn=$(basename "$fc")
@@ -75,7 +76,7 @@ for bin in \
 done | sort -u | while read -r lib; do
   base=$(basename "$lib")
   case "$base" in
-    libc.so*|libm.so*|libdl.so*|libpthread.so*|librt.so*|ld-linux*|libresolv.so*|libnss_*.so*|libutil.so*) continue ;;
+    libc.so*|libm.so*|libmvec.so*|libdl.so*|libpthread.so*|librt.so*|ld-linux*|libresolv.so*|libnss_*.so*|libutil.so*) continue ;;
     libSDL2*|libasound.so*) continue ;;
     libGLES*|libEGL*|libgbm*|libdrm*|libglapi*|libgallium*) continue ;;
   esac
@@ -85,70 +86,66 @@ done
 # Ensure libWPEBackend-default.so exists (dlopen'd by libwpe)
 cp -L /out/lib/libWPEBackend-fdo-1.0.so.1 /out/lib/libWPEBackend-default.so
 
-# Isolated Mesa 25 EGL/GLES/DRI/GBM stack for WPEWebProcess & WPEGPUProcess (Hardware Panfrost Mali-G52 + swrast fallback)
-for d in libdril_dri.so panfrost_dri.so rockchip_dri.so kms_swrast_dri.so swrast_dri.so; do
-  [ -e "/usr/lib/aarch64-linux-gnu/dri/$d" ] && cp -L "/usr/lib/aarch64-linux-gnu/dri/$d" "/out/dri/$d"
-done
-for gbm in /usr/lib/aarch64-linux-gnu/gbm/*.so; do
-  [ -e "$gbm" ] && cp -L "$gbm" "/out/gbm/$(basename "$gbm")"
-done
-for ml in libEGL.so.1 libEGL_mesa.so.0 libGLESv2.so.2 libglapi.so.0 libgbm.so.1 libdrm.so.2; do
-  [ -e "/usr/lib/aarch64-linux-gnu/$ml" ] && cp -L "/usr/lib/aarch64-linux-gnu/$ml" "/out/lib-wpe-mesa/$ml"
-done
-for g in /usr/lib/aarch64-linux-gnu/libgallium*.so*; do
-  [ -e "$g" ] && cp -L "$g" "/out/lib-wpe-mesa/$(basename "$g")"
-done
-
-for mbin in /out/dri/*.so /out/gbm/*.so /out/lib-wpe-mesa/*.so*; do
-  [ -e "$mbin" ] || continue
-  ldd "$mbin" 2>/dev/null | grep '=> /' | awk '{print $3}'
-done | sort -u | while read -r lib; do
-  base=$(basename "$lib")
-  case "$base" in
-    libc.so*|libm.so*|libdl.so*|libpthread.so*|librt.so*|ld-linux*|libresolv.so*|libnss_*.so*|libutil.so*) continue ;;
-  esac
-  [ -e "/out/lib/$base" ] && continue
-  [ -e "/out/lib-wpe-mesa/$base" ] && continue
-  cp -L "$lib" "/out/lib-wpe-mesa/$base"
-done
-
-cat > /out/egl_vendor.d/50_mesa.json << "EOF"
-{
-    "file_format_version" : "1.0.0",
-    "ICD" : {
-        "library_path" : "/data/roms/ports/BananaBrowser/lib-wpe-mesa/libEGL_mesa.so.0"
-    }
-}
-EOF
-
-# Wrap WPEWebProcess & WPEGPUProcess: use real Mali-G52 (panfrost_dri.so) when HW EGL mode active, else swrast
+# Wrap WPEWebProcess & WPEGPUProcess to use isolated bundled Mesa (swrast + Wayland EGL) while main BananaBrowser stays on BananaOS native Mesa 25 + DUAL-KMSDRM
 for proc in WPEWebProcess WPEGPUProcess; do
   [ -e "/out/wpe-exec/$proc" ] || continue
   mv "/out/wpe-exec/$proc" "/out/wpe-exec/${proc}.bin"
   cat > "/out/wpe-exec/$proc" << EOF
 #!/bin/sh
-DIR="/data/roms/ports/BananaBrowser"
-export LD_LIBRARY_PATH="\$DIR/lib-wpe-mesa:\$DIR/lib"
+DIR="\$(cd "\$(dirname "\$0")/.." && pwd)"
+export LD_LIBRARY_PATH="\$DIR/lib-wpe-mesa:\$DIR/lib\${LD_LIBRARY_PATH:+:\$LD_LIBRARY_PATH}"
 export LIBGL_DRIVERS_PATH="\$DIR/dri"
 export GBM_BACKENDS_PATH="\$DIR/gbm"
 export __EGL_VENDOR_LIBRARY_DIRS="\$DIR/egl_vendor.d"
+export WPE_BACKEND_LIBRARY="\$DIR/lib/libWPEBackend-fdo-1.0.so.1"
+export GIO_EXTRA_MODULES="\$DIR/gio-modules"
+export GST_PLUGIN_SYSTEM_PATH_1_0="\$DIR/gstreamer-1.0"
+export GST_PLUGIN_SCANNER="\$DIR/gst-plugin-scanner"
+export GST_REGISTRY_FORK="no"
 export EGL_LOG_LEVEL=fatal
-if [ "\$BANANA_USE_HW_GPU" = "1" ] && [ -e /dev/dri/renderD128 ]; then
+if [ "\${BANANA_USE_HW_GPU:-0}" = "1" ] && [ -e /dev/dri/renderD128 ]; then
   unset LIBGL_ALWAYS_SOFTWARE
-  if [ "\$BANANA_LOW_RAM" = "1" ]; then
-    export WEBKIT_DISABLE_DMABUF_RENDERER=1
-  else
-    unset WEBKIT_DISABLE_DMABUF_RENDERER
-  fi
+  unset WEBKIT_DISABLE_DMABUF_RENDERER
+  unset WEBKIT_SKIA_ENABLE_CPU_RENDERING
 else
   export LIBGL_ALWAYS_SOFTWARE=1
   export WEBKIT_DISABLE_DMABUF_RENDERER=1
+  export WEBKIT_SKIA_ENABLE_CPU_RENDERING=1
+  export WEBKIT_SKIA_GPU_PAINTING_THREADS=0
 fi
 exec "\$DIR/wpe-exec/${proc}.bin" "\$@"
 EOF
   chmod +x "/out/wpe-exec/$proc" "/out/wpe-exec/${proc}.bin"
 done
 chmod +x /out/wpe-exec/WPENetworkProcess /out/BananaBrowser
+
+# Copy BananaBrowser LICENSE and bundled library copyright notices for Store compliance
+cp -f /work/LICENSE /out/LICENSE 2>/dev/null || true
+rm -rf /out/licenses
+mkdir -p /out/licenses
+python3 - << 'LICPY'
+import glob, os, shutil
+want = set()
+for d in ("/out/lib", "/out/gstreamer-1.0", "/out/gdk-pixbuf-loaders", "/out/gio-modules", "/out/wpe-exec/injected-bundle"):
+    if os.path.isdir(d):
+        for fn in os.listdir(d):
+            if ".so" in fn:
+                want.add(fn)
+pkgs = set()
+for lp in glob.glob("/var/lib/dpkg/info/*.list"):
+    pkg = os.path.basename(lp).split(":")[0][:-5] if lp.endswith(".list") else ""
+    pkg_base = os.path.basename(lp)[:-5].split(":")[0]
+    with open(lp, "r", errors="ignore") as f:
+        for line in f:
+            bn = os.path.basename(line.strip())
+            if bn in want:
+                pkgs.add(pkg_base)
+for pkg in sorted(pkgs):
+    cp_path = f"/usr/share/doc/{pkg}/copyright"
+    if os.path.isfile(cp_path):
+        shutil.copy2(cp_path, f"/out/licenses/{pkg}.copyright")
+print(f"Copied {len(os.listdir('/out/licenses'))} license files")
+LICPY
 
 # Patch hardcoded paths in libWPEWebKit-2.0.so.1 and libgnutls.so.30
 python3 - << 'PY'
@@ -185,4 +182,4 @@ patch_file('/out/lib/libgnutls.so.30', [
 ])
 PY
 
-du -sh /out /out/lib /out/lib-wpe-mesa /out/gstreamer-1.0 /out/dri
+du -sh /out /out/lib /out/gstreamer-1.0

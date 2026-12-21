@@ -12,11 +12,11 @@ done
 SAVED_CPU="$( [ -n "$CPU_GOV_FILE" ] && cat "$CPU_GOV_FILE" 2>/dev/null )"
 
 LIVE_DATA="/tmp/banana-live-data"
+CACHE_MNT="/tmp/banana-browser-cache"
+MOUNTED_CACHE_IMG=0
 SYNC_PID=""
 CLEANED_UP=0
 CREATED_ZRAM=0
-CREATED_SWAPFILE=""
-SAVED_SWAPPINESS=""
 
 sync_live_data() {
   [ "$1" = "--headless-test" ] && return
@@ -31,7 +31,7 @@ sync_live_data() {
   for cf in "$LIVE_DATA"/cookies.sqlite*; do
     [ -e "$cf" ] && cp -f "$cf" "$DIR/userdata/" 2>/dev/null
   done
-  if [ -d "$LIVE_DATA/webdata" ]; then
+  if [ "${LOW_RAM:-0}" != "1" ] && [ -d "$LIVE_DATA/webdata" ]; then
     mkdir -p "$DIR/userdata/webdata" 2>/dev/null
     cp -rf "$LIVE_DATA/webdata/." "$DIR/userdata/webdata/" 2>/dev/null
   fi
@@ -47,8 +47,19 @@ restore_power() {
   SKIP_CACHE_SAVE=0
   [ -f "$LIVE_DATA/.cleared" ] && SKIP_CACHE_SAVE=1
   sync_live_data "$MODE_ARG"
-  if [ "${LOW_RAM:-0}" = "0" ] && [ "$SKIP_CACHE_SAVE" = "0" ] && [ "$MODE_ARG" != "--headless-test" ] && [ -d "$XDG_CACHE_HOME/webcache" ]; then
+  if [ "$MOUNTED_CACHE_IMG" = "1" ]; then
+    if [ "$SKIP_CACHE_SAVE" = "1" ]; then
+      rm -rf "$CACHE_MNT/webcache"/* 2>/dev/null
+    fi
+    sync
+    umount "$CACHE_MNT" 2>/dev/null || umount -l "$CACHE_MNT" 2>/dev/null
+  elif [ "${LOW_RAM:-0}" = "0" ] && [ "$SKIP_CACHE_SAVE" = "0" ] && [ "$MODE_ARG" != "--headless-test" ] && [ -d "$XDG_CACHE_HOME/webcache" ]; then
     CACHE_KB=$(du -sk "$XDG_CACHE_HOME/webcache" 2>/dev/null | awk '{print $1}')
+    if [ "${CACHE_KB:-0}" -gt 98304 ]; then
+      # Prune HTTP blob cache if > 96 MB so CacheStorage (ServiceWorkers) always fits and stays in sync!
+      rm -rf "$XDG_CACHE_HOME/webcache/WebKitCache" 2>/dev/null
+      CACHE_KB=$(du -sk "$XDG_CACHE_HOME/webcache" 2>/dev/null | awk '{print $1}')
+    fi
     if [ "${CACHE_KB:-0}" -gt 0 ] && [ "${CACHE_KB:-0}" -le 131072 ]; then
       tar -cf "$DIR/userdata/webcache.tar.tmp" -C "$XDG_CACHE_HOME/webcache" . 2>/dev/null \
         && mv -f "$DIR/userdata/webcache.tar.tmp" "$DIR/userdata/webcache.tar" 2>/dev/null \
@@ -61,14 +72,22 @@ restore_power() {
     swapoff /dev/zram0 2>/dev/null
     echo 1 > /sys/block/zram0/reset 2>/dev/null
   fi
-  if [ -n "$CREATED_SWAPFILE" ]; then
-    swapoff "$CREATED_SWAPFILE" 2>/dev/null
-    rm -f "$CREATED_SWAPFILE" 2>/dev/null
-  fi
-  [ -n "$SAVED_SWAPPINESS" ] && echo "$SAVED_SWAPPINESS" > /proc/sys/vm/swappiness 2>/dev/null
   echo 0 > /sys/class/backlight/backlight0/bl_power 2>/dev/null
   if [ -f /tmp/banana_browser.log ] && [ "$LOG_FILE" = "/tmp/banana_browser.log" ]; then
-    tail -n 400 /tmp/banana_browser.log > "$DIR/banana_browser.log" 2>/dev/null
+    TOTAL_LINES=$(wc -l < /tmp/banana_browser.log 2>/dev/null || echo 0)
+    if [ "${TOTAL_LINES:-0}" -gt 400 ]; then
+      {
+        head -n 40 /tmp/banana_browser.log
+        echo "... [truncated middle of log] ..."
+        tail -n 360 /tmp/banana_browser.log
+      } > "$DIR/banana_browser.log" 2>/dev/null
+    else
+      cat /tmp/banana_browser.log > "$DIR/banana_browser.log" 2>/dev/null
+    fi
+    {
+      echo "=== DMESG OOM/WPE ==="
+      dmesg 2>/dev/null | grep -iE "oom|killed|banana|wpe" | tail -n 10
+    } >> "$DIR/banana_browser.log" 2>/dev/null
   fi
 }
 MODE_ARG="$1"
@@ -84,10 +103,23 @@ fi
 {
   echo "=== BACKLIGHT & HW ==="
   echo "DRI: $(ls /dev/dri 2>/dev/null | tr '\n' ' ')"
+  echo "GPU_GOV: ${SAVED_GPU:-none} | CPU_GOV: ${SAVED_CPU:-none}"
+  for conn in /sys/class/drm/card*-*; do
+    [ -e "$conn/status" ] || continue
+    st=$(cat "$conn/status" 2>/dev/null)
+    md=$(head -n 1 "$conn/modes" 2>/dev/null)
+    echo "DRM: $(basename "$conn")=$st mode=${md:-none}"
+  done
   echo "V4L2: $(ls /dev/video* 2>/dev/null | tr '\n' ' ')"
   echo "MPP: $(ls /dev/mpp* /dev/rga* /dev/media* 2>/dev/null | tr '\n' ' ')"
   echo "ZRAM: $(cat /proc/swaps 2>/dev/null | tail -n +2 | tr '\n' '; ')"
   echo "GLIBC: $(ldd --version 2>&1 | head -1)"
+  # If launched from the Ports shelf (run-port's one_panel_dark), wake the bottom panel backlight as Banana Player does
+  if [ -f /run/banana/panel-off ]; then
+    BL=$(cat /run/banana/panel-off 2>/dev/null)
+    rm -f /run/banana/panel-off 2>/dev/null
+    case "$BL" in /sys/class/backlight/*) [ -w "$BL/bl_power" ] && echo 0 > "$BL/bl_power" ;; esac
+  fi
   for b in /sys/class/backlight/*; do
     [ -d "$b" ] || continue
     echo 0 > "$b/bl_power" 2>/dev/null
@@ -103,13 +135,13 @@ fi
   done
 } > "$LOG_FILE" 2>&1
 
-# Detect 1 GB RG DS+ mode (physical RAM <= 1.5 GB OR user-enabled ram_1gb=1 in settings.ini)
+# Auto-detect memory profile strictly from /proc/meminfo (< 1536 MB -> 1 GB RG DS+, >= 1536 MB -> 3 GB RG DS)
+# Also honor Debug 'Simulate 1 GB Profile' (dbg_force_1gb=1) from settings.ini so test runs match 1 GB cache/env!
 LOW_RAM=0
 MEM_KB=$(awk '/^MemTotal:/ {print $2; exit}' /proc/meminfo 2>/dev/null)
-if [ -n "$MEM_KB" ] && [ "$MEM_KB" -le 1572864 ]; then
+if [ -n "$MEM_KB" ] && [ "$MEM_KB" -lt 1572864 ]; then
   LOW_RAM=1
-fi
-if grep -q '^ram_1gb=1$' "$DIR/userdata/settings.ini" 2>/dev/null; then
+elif grep -q '^dbg_force_1gb=1$' "$DIR/userdata/settings.ini" 2>/dev/null; then
   LOW_RAM=1
 fi
 
@@ -141,16 +173,22 @@ PCM_INFO="$(tr '\n' '; ' < /proc/asound/pcm 2>/dev/null)"
 ASOUND_INFO="$(tr '\n' ' ' < /etc/asound.conf 2>/dev/null | head -c 160)"
 echo "AUDIO: PULSE_SERVER=${PULSE_SERVER:-none} PIPEWIRE=${PIPEWIRE_RUNTIME_DIR:-none} PCM=${PCM_INFO:-none} ASOUND=${ASOUND_INFO:-none}" >> "$LOG_FILE"
 
-# On ALSA-only systems (no PulseAudio), enable ALSA dmix/dsnoop whenever /etc/asound.conf lacks dmix (prevents EBUSY 'Device default is busy' on YouTube/Discord!)
-if [ -z "$PULSE_SERVER" ] && [ -f /usr/share/alsa/alsa.conf ] && ! grep -q 'dmix' /etc/asound.conf 2>/dev/null; then
-  cat > /tmp/banana-alsa.conf << 'EOF'
-</usr/share/alsa/alsa.conf>
+# On ALSA-only speaker/headphone jack setups (no PulseAudio & no active BlueALSA override),
+# write ~/.asoundrc in an isolated $HOME (/tmp/banana-home) because /usr/share/alsa/alsa.conf @hooks loads /etc/asound.conf
+# AFTER $ALSA_CONFIG_PATH, whereas ~/.asoundrc is loaded LAST and cleanly overrides exclusive hw:0 with shared dmix!
+unset ALSA_CONFIG_PATH
+if [ -z "$PULSE_SERVER" ] && ! grep -q 'bluealsa' /etc/asound.conf 2>/dev/null; then
+  export HOME="/tmp/banana-home"
+  mkdir -p "$HOME"
+  cat > "$HOME/.asoundrc" << 'EOF'
 pcm.banana_dmix {
   type dmix
   ipc_key 41234
   ipc_perm 0666
   slave {
     pcm "hw:0,0"
+    format S16_LE
+    channels 2
     rate 48000
   }
 }
@@ -160,10 +198,17 @@ pcm.banana_dsnoop {
   ipc_perm 0666
   slave {
     pcm "hw:0,0"
+    format S16_LE
+    channels 2
     rate 48000
   }
 }
 pcm.!default {
+  @args [ AES0 AES1 AES2 AES3 ]
+  @args.AES0 { type integer default 2 }
+  @args.AES1 { type integer default 130 }
+  @args.AES2 { type integer default 0 }
+  @args.AES3 { type integer default 2 }
   type asym
   playback.pcm {
     type plug
@@ -175,83 +220,95 @@ pcm.!default {
   }
 }
 EOF
-  export ALSA_CONFIG_PATH="/tmp/banana-alsa.conf"
 fi
 
 export XDG_RUNTIME_DIR="/tmp/banana-browser-runtime"
 export XDG_DATA_HOME="$DIR/userdata"
 export XDG_CONFIG_HOME="$DIR/userdata"
-if [ "$LOW_RAM" = "1" ]; then
-  # 1 GB RG DS+ mode: keep webcache, webdata & cookies directly on SD to preserve precious RAM
-  export XDG_CACHE_HOME="$DIR/userdata"
-  mkdir -p "$XDG_RUNTIME_DIR" "$XDG_CACHE_HOME/webcache" "$XDG_DATA_HOME"
-else
-  export XDG_CACHE_HOME="/tmp/banana-browser-cache"
-  mkdir -p "$XDG_RUNTIME_DIR" "$XDG_CACHE_HOME" "$XDG_DATA_HOME"
-  rm -rf "$DIR/userdata/webcache" 2>/dev/null
+# WebKitCache v17 requires POSIX hard links (unsupported on exFAT /data!):
+# - Profile 3GB: RAM tmpfs (/tmp/banana-browser-cache) persisted via webcache.tar on exit/boot (preserves hard links, zero SD I/O)
+# - Profile 1GB: 64 MB no-journal ext4 loopback image (userdata/webcache.ext4) mounted on /tmp/banana-browser-cache (POSIX hard links + zero RAM cost)
+export XDG_CACHE_HOME="$CACHE_MNT"
+mkdir -p "$XDG_RUNTIME_DIR" "$CACHE_MNT" "$XDG_DATA_HOME" "$DIR/userdata/mesa_cache"
+rm -rf "$DIR/userdata/webcache" "$DIR/userdata/cache" 2>/dev/null
+if [ "$LOW_RAM" = "1" ] && [ "$1" != "--headless-test" ]; then
+  CACHE_IMG="$DIR/userdata/webcache.ext4"
+  if [ ! -f "$CACHE_IMG" ] && command -v mke2fs >/dev/null 2>&1; then
+    dd if=/dev/zero of="$CACHE_IMG.tmp" bs=1M count=64 2>/dev/null \
+      && mke2fs -t ext4 -O ^has_journal -F -q "$CACHE_IMG.tmp" 2>/dev/null \
+      && mv -f "$CACHE_IMG.tmp" "$CACHE_IMG" 2>/dev/null \
+      || rm -f "$CACHE_IMG.tmp" 2>/dev/null
+  fi
+  if [ -f "$CACHE_IMG" ]; then
+    umount "$CACHE_MNT" 2>/dev/null || true
+    if mount -o loop,noatime,nodiratime "$CACHE_IMG" "$CACHE_MNT" 2>/dev/null; then
+      MOUNTED_CACHE_IMG=1
+    fi
+  fi
 fi
+mkdir -p "$XDG_CACHE_HOME/webcache"
 chmod 700 "$XDG_RUNTIME_DIR"
 cp "$DIR/ca-certificates.crt" /tmp/banana-ca.crt 2>/dev/null || true
 
-# Try enabling 768 MB ZRAM compressed swap in 1 GB mode if kernel supports it and <512 MB swap exists
-if [ "$LOW_RAM" = "1" ] && [ "$1" != "--headless-test" ]; then
+# Clean up any leftover swapfile from v0.0.2
+rm -f "$DIR/userdata/.banana_swapfile" 2>/dev/null
+
+# Try enabling 768 MB ZRAM compressed swap in 1 GB mode ONLY if kernel actually exposes /sys/block/zram0
+if [ "$LOW_RAM" = "1" ] && [ "$1" != "--headless-test" ] && [ -w /sys/block/zram0/disksize ]; then
   CUR_SWAP_KB=$(awk 'NR>1 {s+=$3} END {print s+0}' /proc/swaps 2>/dev/null)
-  if [ "${CUR_SWAP_KB:-0}" -lt 524288 ]; then
-    modprobe zram 2>/dev/null || true
-    if [ -w /sys/block/zram0/disksize ] && ! grep -q '^/dev/zram0 ' /proc/swaps 2>/dev/null; then
-      echo 1 > /sys/block/zram0/reset 2>/dev/null
-      if grep -q 'zstd' /sys/block/zram0/comp_algorithm 2>/dev/null; then
-        echo zstd > /sys/block/zram0/comp_algorithm 2>/dev/null
-      elif grep -q 'lz4' /sys/block/zram0/comp_algorithm 2>/dev/null; then
-        echo lz4 > /sys/block/zram0/comp_algorithm 2>/dev/null
-      fi
-      echo 805306368 > /sys/block/zram0/disksize 2>/dev/null
-      if mkswap /dev/zram0 >/dev/null 2>&1 && swapon -p 100 /dev/zram0 >/dev/null 2>&1; then
-        CREATED_ZRAM=1
-        echo "[zram] Enabled 768 MB compressed RAM swap on /dev/zram0" >> "$LOG_FILE"
-      fi
+  if [ "${CUR_SWAP_KB:-0}" -lt 524288 ] && ! grep -q '^/dev/zram0 ' /proc/swaps 2>/dev/null; then
+    echo 1 > /sys/block/zram0/reset 2>/dev/null
+    if grep -q 'zstd' /sys/block/zram0/comp_algorithm 2>/dev/null; then
+      echo zstd > /sys/block/zram0/comp_algorithm 2>/dev/null
+    elif grep -q 'lz4' /sys/block/zram0/comp_algorithm 2>/dev/null; then
+      echo lz4 > /sys/block/zram0/comp_algorithm 2>/dev/null
     fi
-  fi
-  # Fallback for RG DS+ kernels without ZRAM: temporary 512 MB SD swapfile prevents hard OOM kills!
-  CUR_SWAP_KB=$(awk 'NR>1 {s+=$3} END {print s+0}' /proc/swaps 2>/dev/null)
-  if [ "${CUR_SWAP_KB:-0}" -lt 262144 ]; then
-    AVAIL_KB=$(df -k "$DIR/userdata" 2>/dev/null | awk 'NR==2 {print $4}')
-    if [ "${AVAIL_KB:-0}" -ge 786432 ]; then
-      SWAP_PATH="$DIR/userdata/.banana_swapfile"
-      rm -f "$SWAP_PATH" 2>/dev/null
-      if (fallocate -l 512M "$SWAP_PATH" 2>/dev/null || dd if=/dev/zero of="$SWAP_PATH" bs=1M count=512 2>/dev/null); then
-        chmod 600 "$SWAP_PATH" 2>/dev/null
-        if mkswap "$SWAP_PATH" >/dev/null 2>&1 && swapon -p 10 "$SWAP_PATH" >/dev/null 2>&1; then
-          CREATED_SWAPFILE="$SWAP_PATH"
-          SAVED_SWAPPINESS="$(cat /proc/sys/vm/swappiness 2>/dev/null)"
-          echo 20 > /proc/sys/vm/swappiness 2>/dev/null
-          echo "[swap] Enabled 512 MB temporary SD swapfile ($SWAP_PATH, swappiness=20)" >> "$LOG_FILE"
-        else
-          rm -f "$SWAP_PATH" 2>/dev/null
-        fi
-      fi
+    echo 805306368 > /sys/block/zram0/disksize 2>/dev/null
+    if mkswap /dev/zram0 >/dev/null 2>&1 && swapon -p 100 /dev/zram0 >/dev/null 2>&1; then
+      CREATED_ZRAM=1
+      echo "[zram] Enabled 768 MB compressed RAM swap on /dev/zram0" >> "$LOG_FILE"
     fi
   fi
 fi
 
-# On 3 GB RG DS, stage SQLite cookies, webdata & single-file webcache archive into fast RAM (/tmp tmpfs)
-if [ "$LOW_RAM" = "0" ] && [ "$1" != "--headless-test" ]; then
-  rm -rf "$XDG_CACHE_HOME/webcache" 2>/dev/null
-  mkdir -p "$XDG_CACHE_HOME/webcache"
-  if [ -f "$DIR/userdata/webcache.tar" ]; then
-    tar -xf "$DIR/userdata/webcache.tar" -C "$XDG_CACHE_HOME/webcache" 2>/dev/null || rm -f "$DIR/userdata/webcache.tar"
+# Stage SQLite cookies & webdata in RAM (/tmp tmpfs) + restore webcache.tar in 3GB mode (eliminates exFAT hard-link & fsync stalls!)
+if [ "$1" != "--headless-test" ]; then
+  if [ "$LOW_RAM" = "0" ] && [ "$MOUNTED_CACHE_IMG" = "0" ]; then
+    rm -rf "$XDG_CACHE_HOME/webcache" 2>/dev/null
+    mkdir -p "$XDG_CACHE_HOME/webcache"
+    if [ -f "$DIR/userdata/webcache.tar" ]; then
+      tar -xf "$DIR/userdata/webcache.tar" -C "$XDG_CACHE_HOME/webcache" 2>/dev/null || rm -f "$DIR/userdata/webcache.tar"
+    fi
   fi
   rm -rf "$LIVE_DATA" 2>/dev/null
-  mkdir -p "$LIVE_DATA/webdata"
+  mkdir -p "$LIVE_DATA"
   for cf in "$DIR/userdata"/cookies.sqlite*; do
     [ -e "$cf" ] && cp -f "$cf" "$LIVE_DATA/" 2>/dev/null
   done
-  if [ -d "$DIR/userdata/webdata" ]; then
-    cp -rf "$DIR/userdata/webdata/." "$LIVE_DATA/webdata/" 2>/dev/null
+  if [ "$LOW_RAM" != "1" ]; then
+    mkdir -p "$LIVE_DATA/webdata"
+    if [ -d "$DIR/userdata/webdata" ]; then
+      cp -rf "$DIR/userdata/webdata/." "$LIVE_DATA/webdata/" 2>/dev/null
+    fi
+    # Guard against ServiceWorker <-> CacheStorage desync (e.g., Telegram Web black screen after unclean exit)
+    if [ -d "$LIVE_DATA/webdata/serviceworkers" ]; then
+      SW_DB="$DIR/userdata/webdata/serviceworkers/ServiceWorkerRegistrations-8.sqlite3"
+      if [ ! -d "$XDG_CACHE_HOME/webcache/CacheStorage" ] || \
+         ( [ "$MOUNTED_CACHE_IMG" = "0" ] && [ -f "$SW_DB" ] && [ -f "$DIR/userdata/webcache.tar" ] && [ "$SW_DB" -nt "$DIR/userdata/webcache.tar" ] ); then
+        rm -rf "$LIVE_DATA/webdata/serviceworkers" "$XDG_CACHE_HOME/webcache/CacheStorage" 2>/dev/null
+      fi
+    fi
+  else
+    # Profile 1GB: keep webdata on microSD instead of copying tens of MB into RAM tmpfs!
+    if [ -d "$DIR/userdata/webdata/serviceworkers" ] && [ ! -d "$XDG_CACHE_HOME/webcache/CacheStorage" ]; then
+      rm -rf "$DIR/userdata/webdata/serviceworkers" 2>/dev/null
+    fi
   fi
   export BANANA_LIVE_DATA_DIR="$LIVE_DATA"
+  SYNC_SEC=180
+  [ "$LOW_RAM" = "1" ] && SYNC_SEC=300
   (
-    while sleep 180; do
+    while sleep "$SYNC_SEC"; do
       sync_live_data
     done
   ) &
@@ -259,6 +316,7 @@ if [ "$LOW_RAM" = "0" ] && [ "$1" != "--headless-test" ]; then
 fi
 
 unset DBUS_SESSION_BUS_ADDRESS
+export DBUS_SESSION_BUS_ADDRESS="unix:path=/dev/null"
 export NO_AT_BRIDGE=1
 export WPE_BACKEND_LIBRARY="$DIR/lib/libWPEBackend-fdo-1.0.so.1"
 export WEBKIT_EXEC_PATH="$DIR/wpe-exec"
@@ -282,70 +340,53 @@ else
   AUDIO_RANK="alsasink:PRIMARY,alsasrc:PRIMARY,pulsesink:NONE,pulsesrc:NONE,openalsink:NONE,oss4sink:NONE,osssink:NONE"
   export ALSOFT_DRIVERS="alsa,null"
 fi
-export GST_PLUGIN_FEATURE_RANK="${AUDIO_RANK},avdec_aac:PRIMARY,opusdec:PRIMARY,faad:SECONDARY,v4l2slh264dec:PRIMARY,v4l2slvp9dec:PRIMARY,v4l2h264dec:PRIMARY,v4l2vp9dec:PRIMARY,avdec_h264:PRIMARY,avdec_av1:NONE,dav1ddec:NONE,aomdec:NONE"
+export GST_PLUGIN_FEATURE_RANK="${AUDIO_RANK},alsadeviceprovider:NONE,avdec_aac:PRIMARY,opusdec:PRIMARY,faad:SECONDARY,v4l2slh264dec:PRIMARY,v4l2slvp9dec:PRIMARY,v4l2h264dec:PRIMARY,v4l2vp9dec:PRIMARY,avdec_h264:PRIMARY,avdec_av1:NONE,dav1ddec:NONE,aomdec:NONE"
 export GST_DEBUG="alsa:2,audiodecoder:2"
 export WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS=1
-export WEBKIT_SKIA_GPU_PAINTING_THREADS=0
+export WEBKIT_SKIA_MSAA_SAMPLE_COUNT=0
+export MESA_SHADER_CACHE_DIR="$DIR/userdata/mesa_cache"
+export MESA_SHADER_CACHE_MAX_SIZE="32M"
+export MESA_DISK_CACHE_DATABASE=1
+export MESA_DISK_CACHE_SINGLE_FILE=1
 if [ "$LOW_RAM" = "1" ]; then
-  # 1 GB RG DS+ mode: force system malloc + immediate mmap return, LLInt-only (no JIT pool), disable GPU DMABuf & shader cache
+  # Profile 1GB (RG DS+ without swap): MALLOC_ARENA_MAX=2, JSC_useFTLJIT=0
   export BANANA_LOW_RAM=1
-  export Malloc=1
-  export G_SLICE=always-malloc
   export MALLOC_ARENA_MAX=2
-  export MALLOC_TRIM_THRESHOLD_=65536
-  export MALLOC_MMAP_THRESHOLD_=131072
-  export MALLOC_MMAP_MAX_=65536
-  export JSC_useJIT=0
   export JSC_useFTLJIT=0
-  export JSC_useDFGJIT=0
-  export JSC_numberOfDFGCompilerThreads=0
+  export JSC_numberOfDFGCompilerThreads=1
   export JSC_numberOfFTLCompilerThreads=0
-  export JSC_forceRAMSize=335544320
-  export JSC_smallHeapRAMFraction=0.10
-  export JSC_mediumHeapRAMFraction=0.18
-  export WEBKIT_SKIA_CPU_PAINTING_THREADS=1
-  export LP_NUM_THREADS=1
-  export MESA_SHADER_CACHE_DISABLE=true
-  export MESA_GLSL_CACHE_DISABLE=true
-  export WEBKIT_DISABLE_DMABUF_RENDERER=1
-else
+  export WEBKIT_SKIA_GPU_PAINTING_THREADS=0
   export WEBKIT_SKIA_CPU_PAINTING_THREADS=2
   export LP_NUM_THREADS=2
-  # Use 2 background compiler threads each so idle Cortex-A55 cores accelerate heavy JS boot (Discord/YouTube)
+else
+  # Profile 3GB (RG DS): full multi-core DFG+FTL JIT + 3-thread SW fallback if SHM is ever used
+  export MALLOC_ARENA_MAX=4
   export JSC_numberOfDFGCompilerThreads=2
   export JSC_numberOfFTLCompilerThreads=2
+  export WEBKIT_SKIA_GPU_PAINTING_THREADS=0
+  export WEBKIT_SKIA_CPU_PAINTING_THREADS=3
+  export LP_NUM_THREADS=3
 fi
 
-export SDL_VIDEODRIVER=offscreen
-export SDL_BANANA_PANELS=1
-export SDL_BANANA_TRACE=1
+# Use BananaOS native KMSDRM dual-display driver + native Mesa 25 (WL_bind=0, dmabuf_import=1)
+# WPEWebProcess uses isolated lib-wpe-mesa Panfrost HW GPU via zwp_linux_dmabuf_v1 (/dev/dri/renderD128),
+# with automatic fallback to SHM software mode if HW EGL fails to produce a first frame.
+unset SDL_VIDEODRIVER SDL_BANANA_PANELS SDL_BANANA_TRACE LIBGL_DRIVERS_PATH GBM_BACKENDS_PATH __EGL_VENDOR_LIBRARY_DIRS BANANA_FORCE_SW
+export SDL_KMSDRM_FIRST="${BANANA_TOP:-DSI-2}"
+export SDL_KMSDRM_REQUIRE_DRM_MASTER=0
+export LD_LIBRARY_PATH="$DIR/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+export WEBKIT_GST_DMABUF_SINK_ENABLED=1
 
 chmod +x "$DIR/BananaBrowser" "$DIR/wpe-exec/WPEWebProcess" "$DIR/wpe-exec/WPEWebProcess.bin" "$DIR/wpe-exec/WPEGPUProcess" "$DIR/wpe-exec/WPEGPUProcess.bin" "$DIR/wpe-exec/WPENetworkProcess" "$DIR/gst-plugin-scanner" 2>/dev/null
 
 if [ "$1" = "--headless-test" ]; then
-  export LD_LIBRARY_PATH="$DIR/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+  export SDL_VIDEODRIVER=dummy
   "$DIR/BananaBrowser" "$@" >> "$LOG_FILE" 2>&1
   exit $?
 fi
 
-# Primary attempt: Debian Mesa 25 EGL/GBM/Panfrost + Mali-G52 DMA-BUF zero-copy
-START_S=$(date +%s 2>/dev/null || echo 0)
-WEBKIT_GST_DMABUF_SINK_ENABLED=1 \
-LD_LIBRARY_PATH="$DIR/lib-wpe-mesa:$DIR/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
-LIBGL_DRIVERS_PATH="$DIR/dri" \
-GBM_BACKENDS_PATH="$DIR/gbm" \
-__EGL_VENDOR_LIBRARY_DIRS="$DIR/egl_vendor.d" \
-  "$DIR/BananaBrowser" "$@" >> "$LOG_FILE" 2>&1
+"$DIR/BananaBrowser" "$@" >> "$LOG_FILE" 2>&1
 RC=$?
-END_S=$(date +%s 2>/dev/null || echo 10)
-
-if [ "$RC" -ne 0 ] && [ $((END_S - START_S)) -lt 6 ]; then
-  echo "[launch] HW Mesa exited early (rc=$RC), falling back to BananaOS native EGL + SHM..." >> "$LOG_FILE"
-  export LD_LIBRARY_PATH="$DIR/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-  export BANANA_FORCE_SW=1
-  "$DIR/BananaBrowser" "$@" >> "$LOG_FILE" 2>&1
-  RC=$?
-fi
 
 restore_power
 exit $RC
