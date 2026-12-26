@@ -2,7 +2,7 @@
 
 Native dual-screen web browser built for **BananaOS** on the **Anbernic RG DS** and **RG DS+**.
 
-- **Top Screen:** Hardware-accelerated web rendering (WPE WebKit + Mali-G52 Panfrost via DMA-BUF, with automatic SHM fallback) with smooth touch scrolling, fullscreen video, ALSA audio, and microphone permission support (`getUserMedia`).
+- **Top Screen:** Hardware-accelerated zero-copy web rendering (WPE WebKit + Mali-G52 Panfrost via native DMA-BUF Pool, with automatic SHM fallback) with smooth 60 Hz kinetic touch scrolling, fullscreen video, ALSA audio, and microphone permission support (`getUserMedia`).
 - **Bottom Screen:** Native dual-screen (`DUAL-KMSDRM`) touch & gamepad interface featuring a compact URL bar, tabs with favicons, Bookmarks / History / Downloads, live performance monitor (optional, in Debug), on-screen keyboard, and dual-screen Settings.
 
 ## ✨ Highlights
@@ -10,7 +10,8 @@ Native dual-screen web browser built for **BananaOS** on the **Anbernic RG DS** 
 - **Modern Web Support:** Works with YouTube, Discord, Telegram Web, RetroAchievements, and modern web apps.
 - **Dual-Screen UI & Themes:** Rounded interface with switches, 3 themes, 8 accent colors, adaptive page tinting, and **6 languages** (Português BR, English, Español, Русский, Français, Deutsch).
 - **Custom Start Page & Welcome Guide:** Guided first-run setup plus a 3×3 bookmark grid navigable with D-Pad or left stick.
-- **Media & Comfort:** Built-in ad blocker, Reading Mode (also available per bookmark), fullscreen aspect ratios (`Fit`, `14:9`, `Crop`, `Stretch`), screen-off mode (`L2`), and configurable bottom screen auto-off.
+- **Media & Comfort:** Built-in ad blocker, global and per-bookmark **JavaScript toggle (`JS ON / OFF`)**, Reading Mode (also available per bookmark), fullscreen aspect ratios (`Fit`, `14:9`, `Crop`, `Stretch`), dynamic CPU/GPU power profiles (`Auto`, `Max Perf`, `Power Save`), screen-off mode (`L2`, automatically following the keyboard screen when swapped), and configurable auto-off.
+- **What's New Screen:** Automatic per-release changelog screen highlighting new features, performance improvements, and fixes after each update.
 - **Optimized for RG DS & RG DS+:** Automatic memory profile detection (`3GB-RGDS` vs. `1GB-RGDS+`) with strict cache limits and aggressive tab hibernation to keep RAM healthy on 1 GB devices.
 - **Persistent User Data:** Saves logins, open tabs/sessions, bookmarks, history, and settings locally in `userdata/`.
 
@@ -28,7 +29,7 @@ Native dual-screen web browser built for **BananaOS** on the **Anbernic RG DS** 
 | **▲ / ▼** | Scroll page up / down (or navigate menus) |
 | **L1 / R1** | Switch open tabs |
 | **L1 + R1** | Swap screens (Web on bottom with direct touch / UI on top with buttons) |
-| **L2** | Turn off bottom screen |
+| **L2** | Turn off keyboard/UI screen (works both normal and swapped) |
 | **R2** | Cycle fullscreen aspect ratio |
 | **START** | Open / close Settings |
 | **SELECT** | Save session & exit |

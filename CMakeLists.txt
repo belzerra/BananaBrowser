@@ -12,6 +12,7 @@ pkg_check_modules(WPE_WEBKIT REQUIRED wpe-webkit-2.0)
 pkg_check_modules(WPE_FDO REQUIRED wpebackend-fdo-1.0)
 pkg_check_modules(WAYLAND_SERVER REQUIRED wayland-server)
 pkg_check_modules(GDK_PIXBUF REQUIRED gdk-pixbuf-2.0)
+pkg_check_modules(GBM REQUIRED gbm)
 
 if(EXISTS "/opt/imgui/imgui.cpp")
   set(IMGUI_DIR "/opt/imgui")
@@ -56,6 +57,7 @@ target_include_directories(BananaBrowser PRIVATE
   ${WPE_FDO_INCLUDE_DIRS}
   ${WAYLAND_SERVER_INCLUDE_DIRS}
   ${GDK_PIXBUF_INCLUDE_DIRS}
+  ${GBM_INCLUDE_DIRS}
 )
 
 target_compile_options(BananaBrowser PRIVATE
@@ -78,6 +80,7 @@ target_link_libraries(BananaBrowser PRIVATE
   ${WPE_FDO_LIBRARIES}
   ${WAYLAND_SERVER_LIBRARIES}
   ${GDK_PIXBUF_LIBRARIES}
+  ${GBM_LIBRARIES}
   dl
   pthread
 )

@@ -355,7 +355,6 @@ if [ "$LOW_RAM" = "1" ]; then
   export JSC_useFTLJIT=0
   export JSC_numberOfDFGCompilerThreads=1
   export JSC_numberOfFTLCompilerThreads=0
-  export WEBKIT_SKIA_GPU_PAINTING_THREADS=0
   export WEBKIT_SKIA_CPU_PAINTING_THREADS=2
   export LP_NUM_THREADS=2
 else
@@ -363,7 +362,6 @@ else
   export MALLOC_ARENA_MAX=4
   export JSC_numberOfDFGCompilerThreads=2
   export JSC_numberOfFTLCompilerThreads=2
-  export WEBKIT_SKIA_GPU_PAINTING_THREADS=0
   export WEBKIT_SKIA_CPU_PAINTING_THREADS=3
   export LP_NUM_THREADS=3
 fi

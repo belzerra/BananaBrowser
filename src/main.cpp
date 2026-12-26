@@ -13,6 +13,9 @@
 #include <wpe/fdo.h>
 #include <wpe/fdo-egl.h>
 #include <wpe/unstable/fdo-shm.h>
+#include <wpe/unstable/fdo-dmabuf.h>
+#include <gbm.h>
+#include <drm/drm_fourcc.h>
 #include <wayland-server.h>
 #include <libsoup/soup.h>
 #include <gdk-pixbuf/gdk-pixbuf.h>
@@ -21,18 +24,22 @@
 #include <atomic>
 #include <cctype>
 #include <cmath>
+#include <csignal>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <execinfo.h>
 #include <filesystem>
 #include <fstream>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include <dlfcn.h>
@@ -46,7 +53,7 @@ namespace fs = std::filesystem;
 
 namespace {
 
-constexpr const char* kAppVersion = "0.0.6";
+constexpr const char* kAppVersion = "0.0.7";
 
 // Dynamic dual-panel geometry (panel adapts to RG DS 640x480 and RG DS+ 1024x768; WPE viewport fixed at 640x480 with GPU GL_LINEAR upscale)
 int g_panelW = 640;
@@ -945,10 +952,18 @@ constexpr const char* kBaseUxJs = R"JS(
     }
   }
 
+  var wasNativeFs = false;
   function onFsChange() {
     var nativeFs = !!(document.fullscreenElement || document.webkitFullscreenElement);
-    if (nativeFs) window.__bananaFsFlag = true;
-    else if (!document.documentElement.classList.contains('banana-fs-active')) window.__bananaFsFlag = false;
+    if (nativeFs) {
+      wasNativeFs = true;
+      window.__bananaFsFlag = true;
+    } else if (wasNativeFs) {
+      wasNativeFs = false;
+      window.__bananaFsFlag = false;
+    } else if (!document.documentElement.classList.contains('banana-fs-active')) {
+      window.__bananaFsFlag = false;
+    }
     applyVideoTransform();
     notifyHostFs(isFsNow());
   }
@@ -958,7 +973,14 @@ constexpr const char* kBaseUxJs = R"JS(
   document.addEventListener('loadedmetadata', applyVideoTransform, true);
   document.addEventListener('playing', applyVideoTransform, true);
   setInterval(function() {
-    if (isFsNow()) applyVideoTransform();
+    if (isFsNow()) {
+      var v = document.querySelector('video');
+      if (!v || !v.isConnected) {
+        window.__bananaExitFs();
+        return;
+      }
+      applyVideoTransform();
+    }
   }, 800);
 
   // Auto Trackpad <-> Keyboard switching on text field focus (for RG DS+ non-touch top screen)
@@ -1845,20 +1867,46 @@ void LogMemoryTelemetry(const char* eventTag, const std::string& extra = "") {
     std::fflush(stdout);
 }
 
-void SetBottomBacklightPower(bool on) {
-    // On RG DS DTB: backlight0 is bottom screen (DSI-1), backlight1 is top screen (DSI-2)
-    std::ofstream f("/sys/class/backlight/backlight0/bl_power");
-    if (f) f << (on ? "0\n" : "4\n");
+void SetUiBacklightPower(bool on, bool swapped) {
+    // On RG DS DTB: backlight0 is physical bottom screen (DSI-1), backlight1 is physical top screen (DSI-2)
+    const char* uiBl  = swapped ? "/sys/class/backlight/backlight1/bl_power"
+                                : "/sys/class/backlight/backlight0/bl_power";
+    const char* webBl = swapped ? "/sys/class/backlight/backlight0/bl_power"
+                                : "/sys/class/backlight/backlight1/bl_power";
+    { std::ofstream f(webBl); if (f) f << "0\n"; }
+    { std::ofstream f(uiBl);  if (f) f << (on ? "0\n" : "4\n"); }
 }
 
-// Temporary CPU boost during active page loads (restores original governor automatically on settle or after 12s cap!)
+void RestoreAllBacklights() {
+    { std::ofstream f("/sys/class/backlight/backlight0/bl_power"); if (f) f << "0\n"; }
+    { std::ofstream f("/sys/class/backlight/backlight1/bl_power"); if (f) f << "0\n"; }
+}
+
+enum class PowerMode { Auto = 0, MaxPerf = 1, Eco = 2 };
+
+// Smart dynamic CPU + GPU boost controller (keeps RK3566 cool on idle pages, instant max clock on touch/scroll/load/video!)
 struct CpuBoostController {
     std::string govPath;
     std::string savedGov;
+    std::string idleCpuGov = "schedutil";
+    std::string gpuGovPath;
+    std::string savedGpuGov;
+    std::string idleGpuGov = "simple_ondemand";
+    PowerMode mode = PowerMode::Auto;
     bool active = false;
+    bool initializedIdle = false;
     bool wasLoading = false;
     uint32_t loadStartedMs = 0;
     uint32_t boostUntilMs = 0;
+
+    static bool fileHasToken(const std::string& path, const char* tok) {
+        std::ifstream f(path);
+        std::string w;
+        while (f >> w) {
+            if (w == tok) return true;
+        }
+        return false;
+    }
 
     void init() {
         static const char* kPaths[] = {
@@ -1871,57 +1919,93 @@ struct CpuBoostController {
             if (in >> g && !g.empty()) {
                 govPath = p;
                 savedGov = g;
-                std::fprintf(stderr, "[cpu] Detected cpufreq governor '%s' at %s\n", savedGov.c_str(), govPath.c_str());
-                return;
+                std::string avail = (fs::path(p).parent_path() / "scaling_available_governors").string();
+                if (fileHasToken(avail, "schedutil")) idleCpuGov = "schedutil";
+                else if (fileHasToken(avail, "ondemand")) idleCpuGov = "ondemand";
+                else idleCpuGov = g;
+                break;
             }
         }
+        std::error_code ec;
+        if (fs::exists("/sys/class/devfreq", ec)) {
+            for (const auto& entry : fs::directory_iterator("/sys/class/devfreq", ec)) {
+                std::string name = entry.path().filename().string();
+                if (name.find("gpu") != std::string::npos) {
+                    std::string gp = (entry.path() / "governor").string();
+                    std::ifstream gin(gp);
+                    std::string gg;
+                    if (gin >> gg && !gg.empty()) {
+                        gpuGovPath = gp;
+                        savedGpuGov = gg;
+                        std::string avail = (entry.path() / "available_governors").string();
+                        if (fileHasToken(avail, "simple_ondemand")) idleGpuGov = "simple_ondemand";
+                        else idleGpuGov = gg;
+                        break;
+                    }
+                }
+            }
+        }
+        std::fprintf(stderr, "[power] CPU gov='%s' (idle='%s') | GPU gov='%s' (idle='%s')\n",
+                     savedGov.c_str(), idleCpuGov.c_str(), savedGpuGov.c_str(), idleGpuGov.c_str());
     }
 
-    void writeGov(const std::string& gov) {
+    void writeCpuGov(const std::string& gov) {
         if (govPath.empty() || gov.empty()) return;
         std::ofstream out(govPath);
         if (out) out << gov << "\n";
     }
 
-    void touchBoost(uint32_t nowMs) {
-        if (govPath.empty() || savedGov == "performance") return;
-        boostUntilMs = std::max(boostUntilMs, nowMs + 2500);
-        if (!active) {
-            writeGov("performance");
-            active = true;
-        }
+    void writeGpuGov(const std::string& gov) {
+        if (gpuGovPath.empty() || gov.empty()) return;
+        std::ofstream out(gpuGovPath);
+        if (out) out << gov << "\n";
+    }
+
+    void setPerfState(bool high) {
+        if (mode == PowerMode::MaxPerf) high = true;
+        else if (mode == PowerMode::Eco) high = false;
+        if (initializedIdle && active == high) return;
+        initializedIdle = true;
+        active = high;
+        writeCpuGov(high ? "performance" : idleCpuGov);
+        writeGpuGov(high ? "performance" : idleGpuGov);
+    }
+
+    void applyMode(PowerMode m, uint32_t nowMs) {
+        mode = m;
+        initializedIdle = false;
+        if (m == PowerMode::MaxPerf) setPerfState(true);
+        else if (m == PowerMode::Eco) setPerfState(false);
+        else setPerfState(nowMs < boostUntilMs);
+    }
+
+    void touchBoost(uint32_t nowMs, uint32_t durMs = 1800) {
+        if (mode != PowerMode::Auto) return;
+        boostUntilMs = std::max(boostUntilMs, nowMs + durMs);
+        setPerfState(true);
     }
 
     void update(bool isLoading, uint32_t nowMs) {
-        if (govPath.empty() || savedGov == "performance") return;
+        if (mode == PowerMode::MaxPerf) { setPerfState(true); return; }
+        if (mode == PowerMode::Eco)     { setPerfState(false); return; }
+        if (!initializedIdle) setPerfState(true);
         if (isLoading && !wasLoading) {
             loadStartedMs = nowMs;
         }
         wasLoading = isLoading;
 
-        if (isLoading) {
-            // Boost during page load, capped at 12 seconds max per load so a slow/stalled request never drains battery
-            if (nowMs - loadStartedMs < 12000) {
-                boostUntilMs = nowMs + 1500; // 1.5s tail for post-load JS hydration
-                if (!active) {
-                    writeGov("performance");
-                    active = true;
-                }
-            } else if (active) {
-                writeGov(savedGov);
-                active = false;
-            }
-        } else if (active && nowMs >= boostUntilMs) {
-            writeGov(savedGov);
-            active = false;
+        if (isLoading && (nowMs - loadStartedMs < 10000)) {
+            boostUntilMs = std::max(boostUntilMs, nowMs + 1200);
+            setPerfState(true);
+        } else if (nowMs >= boostUntilMs) {
+            setPerfState(false);
         }
     }
 
     void restore() {
-        if (active) {
-            writeGov(savedGov);
-            active = false;
-        }
+        if (!savedGov.empty()) writeCpuGov(savedGov);
+        if (!savedGpuGov.empty()) writeGpuGov(savedGpuGov);
+        active = false;
     }
 };
 
@@ -2797,6 +2881,7 @@ struct Bookmark {
     std::string url;
     BookmarkUaMode uaMode = BookmarkUaMode::Default;
     bool autoReader = false;
+    bool noJs = false;
 };
 
 struct WebTab {
@@ -2817,31 +2902,260 @@ struct WebTab {
     uint32_t startPageFinishAtMs = 0;
     int crashCount = 0;
     uint32_t lastCrashMs = 0;
+    bool intentionalRecycle = false;
     BookmarkUaMode uaOverride = BookmarkUaMode::Default;
     bool hasSiteColor = false;
     ImVec4 siteColor = ImVec4(0.0f, 0.0f, 0.0f, 1.0f);
     bool readerModeActive = false;
     bool pendingAutoReader = false;
+    bool jsDisabled = false;
     std::string readerOrigUrl;
 
     struct wpe_view_backend_exportable_fdo* exportable = nullptr;
+    struct wpe_view_backend_dmabuf_pool_fdo* dmabufPool = nullptr;
     struct wpe_view_backend* wpeBackend = nullptr;
     WebKitWebView* webView = nullptr;
 
     GLuint texId = 0;
     std::vector<uint32_t> rgbaBuf;
     bool texDirty = false;
+    bool hasValidFrame = false;
     int framesReceived = 0;
 
     struct wpe_fdo_egl_exported_image* currentEglImg = nullptr;
     struct wpe_fdo_egl_exported_image* pendingEglImg = nullptr;
     struct wpe_fdo_egl_exported_image* retiredEglImg = nullptr;
+    struct wpe_dmabuf_pool_entry* currentDmabufEntry = nullptr;
+    struct wpe_dmabuf_pool_entry* pendingDmabufEntry = nullptr;
+    struct wpe_dmabuf_pool_entry* retiredDmabufEntry = nullptr;
     bool eglImgDirty = false;
     bool needsFrameComplete = false;
 };
 
 static PFNGLEGLIMAGETARGETTEXTURE2DOESPROC g_glEGLImageTargetTexture2DOES = nullptr;
+static PFNEGLCREATEIMAGEKHRPROC g_eglCreateImageKHR = nullptr;
+static PFNEGLDESTROYIMAGEKHRPROC g_eglDestroyImageKHR = nullptr;
+static EGLDisplay g_eglDpy = EGL_NO_DISPLAY;
+static bool g_hasDmabufModifiers = false;
+static int g_drmRenderFd = -1;
+static struct gbm_device* g_gbmDev = nullptr;
 static bool g_hasBgraExt = false;
+static std::mutex g_dmabufMtx;
+static std::unordered_set<WebTab*> g_liveTabs;
+
+struct DmabufEntryData {
+    struct gbm_bo* bo = nullptr;
+    int fd = -1;
+    EGLImageKHR eglImg = EGL_NO_IMAGE_KHR;
+};
+
+static struct wpe_dmabuf_pool_entry* OnDmabufCreateEntry(void*) {
+    if (!g_gbmDev || g_eglDpy == EGL_NO_DISPLAY || !g_eglCreateImageKHR) return nullptr;
+
+    struct gbm_bo* bo = nullptr;
+    int fd = -1;
+    uint32_t stride = 0;
+    uint32_t offset = 0;
+    uint64_t mod = DRM_FORMAT_MOD_INVALID;
+    EGLImageKHR img = EGL_NO_IMAGE_KHR;
+
+    auto tryAllocAndImport = [&](uint32_t gbmFlags) -> bool {
+        struct gbm_bo* candBo = gbm_bo_create(
+            g_gbmDev, static_cast<uint32_t>(g_webW), static_cast<uint32_t>(g_webH),
+            GBM_FORMAT_XRGB8888, gbmFlags);
+        if (!candBo) return false;
+        int candFd = gbm_bo_get_fd(candBo);
+        if (candFd < 0) {
+            gbm_bo_destroy(candBo);
+            return false;
+        }
+        uint32_t candStride = gbm_bo_get_stride(candBo);
+        uint32_t candOffset = gbm_bo_get_offset(candBo, 0);
+        uint64_t candMod = gbm_bo_get_modifier(candBo);
+
+        EGLint attribs[24];
+        int ai = 0;
+        attribs[ai++] = EGL_WIDTH;                     attribs[ai++] = g_webW;
+        attribs[ai++] = EGL_HEIGHT;                    attribs[ai++] = g_webH;
+        attribs[ai++] = EGL_LINUX_DRM_FOURCC_EXT;      attribs[ai++] = DRM_FORMAT_XRGB8888;
+        attribs[ai++] = EGL_DMA_BUF_PLANE0_FD_EXT;     attribs[ai++] = candFd;
+        attribs[ai++] = EGL_DMA_BUF_PLANE0_OFFSET_EXT; attribs[ai++] = static_cast<EGLint>(candOffset);
+        attribs[ai++] = EGL_DMA_BUF_PLANE0_PITCH_EXT;  attribs[ai++] = static_cast<EGLint>(candStride);
+        if (g_hasDmabufModifiers && candMod != DRM_FORMAT_MOD_INVALID) {
+            attribs[ai++] = EGL_DMA_BUF_PLANE0_MODIFIER_LO_EXT; attribs[ai++] = static_cast<EGLint>(candMod & 0xFFFFFFFFu);
+            attribs[ai++] = EGL_DMA_BUF_PLANE0_MODIFIER_HI_EXT; attribs[ai++] = static_cast<EGLint>((candMod >> 32) & 0xFFFFFFFFu);
+        }
+        attribs[ai++] = EGL_NONE;
+
+        EGLImageKHR candImg = g_eglCreateImageKHR(g_eglDpy, EGL_NO_CONTEXT, EGL_LINUX_DMA_BUF_EXT, nullptr, attribs);
+        if (candImg == EGL_NO_IMAGE_KHR) {
+            ::close(candFd);
+            gbm_bo_destroy(candBo);
+            return false;
+        }
+        bo = candBo;
+        fd = candFd;
+        stride = candStride;
+        offset = candOffset;
+        mod = candMod;
+        img = candImg;
+        return true;
+    };
+
+    // Prefer Mali-G52 native hardware-tiled / AFBC GPU layout first (25-40% less memory bandwidth than linear!),
+    // with automatic fallback to linear if needed.
+    if (!tryAllocAndImport(GBM_BO_USE_RENDERING)) {
+        if (!tryAllocAndImport(GBM_BO_USE_RENDERING | GBM_BO_USE_LINEAR)) {
+            std::fprintf(stderr, "[dmabuf] gbm_bo_create + eglCreateImageKHR failed (%dx%d)\n", g_webW, g_webH);
+            return nullptr;
+        }
+    }
+    static bool s_loggedMod = false;
+    if (!s_loggedMod) {
+        s_loggedMod = true;
+        std::fprintf(stderr, "[dmabuf] Allocated %dx%d pool buffer (stride=%u mod=0x%llx)\n",
+                     g_webW, g_webH, stride, static_cast<unsigned long long>(mod));
+    }
+
+    int entryFd = ::dup(fd);
+    if (entryFd < 0) {
+        g_eglDestroyImageKHR(g_eglDpy, img);
+        ::close(fd);
+        gbm_bo_destroy(bo);
+        return nullptr;
+    }
+
+    struct wpe_dmabuf_pool_entry_init init{};
+    init.width = static_cast<uint32_t>(g_webW);
+    init.height = static_cast<uint32_t>(g_webH);
+    init.format = DRM_FORMAT_XRGB8888;
+    init.num_planes = 1;
+    init.fds[0] = entryFd;
+    init.strides[0] = stride;
+    init.offsets[0] = offset;
+    init.modifiers[0] = (mod != DRM_FORMAT_MOD_INVALID) ? mod : DRM_FORMAT_MOD_LINEAR;
+
+    struct wpe_dmabuf_pool_entry* entry = wpe_dmabuf_pool_entry_create(&init);
+    if (!entry) {
+        ::close(entryFd);
+        g_eglDestroyImageKHR(g_eglDpy, img);
+        ::close(fd);
+        gbm_bo_destroy(bo);
+        return nullptr;
+    }
+    auto* ed = new DmabufEntryData{bo, fd, img};
+    wpe_dmabuf_pool_entry_set_user_data(entry, ed);
+    return entry;
+}
+
+static void OnDmabufDestroyEntry(void* data, struct wpe_dmabuf_pool_entry* entry) {
+    if (!entry) return;
+    {
+        std::lock_guard<std::mutex> lk(g_dmabufMtx);
+        auto* tab = static_cast<WebTab*>(data);
+        if (tab && g_liveTabs.count(tab)) {
+            if (tab->pendingDmabufEntry == entry) tab->pendingDmabufEntry = nullptr;
+            if (tab->retiredDmabufEntry == entry) tab->retiredDmabufEntry = nullptr;
+            if (tab->currentDmabufEntry == entry) {
+                tab->currentDmabufEntry = nullptr;
+                tab->hasValidFrame = false;
+            }
+        }
+    }
+    auto* ed = static_cast<DmabufEntryData*>(wpe_dmabuf_pool_entry_get_user_data(entry));
+    if (ed) {
+        if (ed->eglImg != EGL_NO_IMAGE_KHR && g_eglDestroyImageKHR && g_eglDpy != EGL_NO_DISPLAY) {
+            g_eglDestroyImageKHR(g_eglDpy, ed->eglImg);
+        }
+        if (ed->fd >= 0) ::close(ed->fd);
+        if (ed->bo) gbm_bo_destroy(ed->bo);
+        delete ed;
+    }
+    wpe_dmabuf_pool_entry_destroy(entry);
+}
+
+static void OnDmabufCommitEntry(void* data, struct wpe_dmabuf_pool_entry* entry) {
+    struct wpe_dmabuf_pool_entry* toRelease = nullptr;
+    struct wpe_view_backend_dmabuf_pool_fdo* pool = nullptr;
+    bool firstFrame = false;
+    {
+        std::lock_guard<std::mutex> lk(g_dmabufMtx);
+        auto* tab = static_cast<WebTab*>(data);
+        if (!tab || !g_liveTabs.count(tab) || !tab->dmabufPool) return;
+        if (tab->pendingDmabufEntry) {
+            toRelease = tab->pendingDmabufEntry;
+            pool = tab->dmabufPool;
+        }
+        tab->pendingDmabufEntry = entry;
+        tab->eglImgDirty = true;
+        tab->hasValidFrame = true;
+        tab->needsFrameComplete = true;
+        tab->framesReceived++;
+        firstFrame = (tab->framesReceived == 1);
+    }
+    if (toRelease && pool) {
+        wpe_view_backend_dmabuf_pool_fdo_dispatch_release_entry(pool, toRelease);
+    }
+    if (firstFrame) {
+        std::fprintf(stderr, "[wpe] First ZERO-COPY DMA-BUF Pool frame received: %dx%d!\n", g_webW, g_webH);
+    }
+}
+
+static const struct wpe_view_backend_dmabuf_pool_fdo_client kDmabufPoolClient = {
+    OnDmabufCreateEntry, OnDmabufDestroyEntry, OnDmabufCommitEntry, nullptr, nullptr, nullptr, nullptr
+};
+
+// Workaround for upstream libWPEBackend-fdo 1.16.0 double-free bug in wpe_view_backend_dmabuf_pool_fdo_destroy
+// (upstream calls wpe_view_backend_destroy(pool->backend) twice in a row at +0x18 and +0x20, causing SIGSEGV on tab close!).
+struct RawWpeDmabufPoolFdo {
+    void* clientBundle;
+    struct wpe_view_backend* backend;
+};
+
+static void SafeDestroyDmabufPool(gpointer rawPtr) {
+    if (!rawPtr) return;
+    auto* raw = static_cast<RawWpeDmabufPoolFdo*>(rawPtr);
+    if (raw->backend) {
+        wpe_view_backend_destroy(raw->backend);
+        raw->backend = nullptr;
+    }
+    if (raw->clientBundle) {
+        auto** vtable = *reinterpret_cast<void***>(raw->clientBundle);
+        using DeletingDtor = void (*)(void*);
+        reinterpret_cast<DeletingDtor>(vtable[1])(raw->clientBundle);
+        raw->clientBundle = nullptr;
+    }
+    ::operator delete(raw);
+}
+
+static void CrashSignalHandler(int sig, siginfo_t* info, void*) {
+    const char* name = (sig == SIGSEGV) ? "SIGSEGV"
+                     : (sig == SIGABRT) ? "SIGABRT"
+                     : (sig == SIGBUS)  ? "SIGBUS"
+                     : (sig == SIGILL)  ? "SIGILL"
+                     : (sig == SIGFPE)  ? "SIGFPE" : "SIGNAL";
+    char hdr[192];
+    int n = std::snprintf(hdr, sizeof(hdr), "\n=== CRASH %s (%d) addr=%p ===\n",
+                          name, sig, info ? info->si_addr : nullptr);
+    if (n > 0) (void)::write(STDERR_FILENO, hdr, static_cast<size_t>(n));
+    void* frames[32];
+    int cnt = backtrace(frames, 32);
+    if (cnt > 0) backtrace_symbols_fd(frames, cnt, STDERR_FILENO);
+    std::signal(sig, SIG_DFL);
+    std::raise(sig);
+}
+
+static void InstallCrashHandler() {
+    struct sigaction sa{};
+    sa.sa_sigaction = CrashSignalHandler;
+    sa.sa_flags = SA_SIGINFO | SA_RESETHAND;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGSEGV, &sa, nullptr);
+    sigaction(SIGABRT, &sa, nullptr);
+    sigaction(SIGBUS,  &sa, nullptr);
+    sigaction(SIGILL,  &sa, nullptr);
+    sigaction(SIGFPE,  &sa, nullptr);
+}
 
 static void OnExportFdoEglImage(void* data, struct wpe_fdo_egl_exported_image* image) {
     auto* tab = static_cast<WebTab*>(data);
@@ -2850,6 +3164,7 @@ static void OnExportFdoEglImage(void* data, struct wpe_fdo_egl_exported_image* i
     }
     tab->pendingEglImg = image;
     tab->eglImgDirty = true;
+    tab->hasValidFrame = true;
     tab->needsFrameComplete = true; // paced to VSync after SDL_GL_SwapWindow!
     tab->framesReceived++;
     if (tab->framesReceived == 1) {
@@ -2891,6 +3206,7 @@ static void OnExportShmBuffer(void* data, struct wpe_fdo_shm_exported_buffer* bu
                 }
             }
             tab->texDirty = true;
+            tab->hasValidFrame = true;
             tab->framesReceived++;
             if (tab->framesReceived == 1) {
                 std::fprintf(stderr, "[wpe] First SHM frame received: %dx%d (stride=%d)\n", w, h, stride);
@@ -2993,6 +3309,9 @@ struct AppState {
     static constexpr int kWelcomeTargetVer = 5;
     int welcomeVer = 0;
     bool showWelcome = false;
+    std::string lastSeenVer;
+    bool showWhatsNew = false;
+    float whatsNewScrollDelta = 0.0f;
     int welcomeStep = 0; // 0..5
     int welcomeFocusIdx = 0;
     uint32_t welcomeStepStartMs = 0;
@@ -3102,6 +3421,12 @@ struct AppState {
     bool running = true;
     bool hasGl = true;
     bool useEgl = false;
+    bool useDmabufPool = false;
+    bool jsEnabled = true;
+    PowerMode dbgPowerMode = PowerMode::Auto;
+    bool sessionDirty = false;
+    bool historyDirty = false;
+    uint32_t lastDiskFlushMs = 0;
     uint32_t lastActivityMs = 0;
 
     // Top-screen touch + kinetic momentum scrolling
@@ -3214,6 +3539,20 @@ static std::string RewriteUrlForMode(const std::string& url, bool wantMobile) {
         return BookmarkUaMode::Default;
     }
 
+    bool findBookmarkNoJs(const std::string& url) const {
+        if (url.empty()) return false;
+        for (const auto& b : bookmarks) {
+            if (b.url == url) return b.noJs;
+        }
+        std::string dom = ExtractDomain(url);
+        if (!dom.empty()) {
+            for (const auto& b : bookmarks) {
+                if (b.noJs && ExtractDomain(b.url) == dom) return true;
+            }
+        }
+        return false;
+    }
+
     bool findBookmarkAutoReader(const std::string& url) const {
         if (url.empty()) return false;
         for (const auto& b : bookmarks) {
@@ -3291,20 +3630,47 @@ static std::string RewriteUrlForMode(const std::string& url, bool wantMobile) {
         WebKitWebView* view = t->webView;
         g_signal_handlers_disconnect_by_data(view, this);
         webkit_web_view_stop_loading(view);
-        webkit_web_view_load_uri(view, "about:blank");
-        for (int gi = 0; gi < 24 && g_main_context_iteration(nullptr, FALSE); ++gi) {}
-        webkit_web_view_terminate_web_process(view);
-        for (int gi = 0; gi < 16 && g_main_context_iteration(nullptr, FALSE); ++gi) {}
 
-        if (t->pendingEglImg) {
+        // Detach texId and release active DMA-BUF pool entries BEFORE terminating the WebProcess
+        if (hasGl && t->texId && useEgl) {
+            GLenum fmt = g_hasBgraExt ? GL_BGRA_EXT : GL_RGBA;
+            uint32_t zeroPx = 0xFF000000u;
+            glBindTexture(GL_TEXTURE_2D, t->texId);
+            glTexImage2D(GL_TEXTURE_2D, 0, fmt, 1, 1, 0, fmt, GL_UNSIGNED_BYTE, &zeroPx);
+            glBindTexture(GL_TEXTURE_2D, 0);
+        }
+        {
+            struct wpe_dmabuf_pool_entry* p1 = nullptr;
+            struct wpe_dmabuf_pool_entry* p2 = nullptr;
+            struct wpe_dmabuf_pool_entry* p3 = nullptr;
+            struct wpe_view_backend_dmabuf_pool_fdo* pool = nullptr;
+            {
+                std::lock_guard<std::mutex> lk(g_dmabufMtx);
+                pool = t->dmabufPool;
+                t->dmabufPool = nullptr;
+                p1 = t->pendingDmabufEntry; t->pendingDmabufEntry = nullptr;
+                p2 = t->retiredDmabufEntry; t->retiredDmabufEntry = nullptr;
+                p3 = t->currentDmabufEntry; t->currentDmabufEntry = nullptr;
+                t->hasValidFrame = false;
+            }
+            if (pool) {
+                if (p1) wpe_view_backend_dmabuf_pool_fdo_dispatch_release_entry(pool, p1);
+                if (p2) wpe_view_backend_dmabuf_pool_fdo_dispatch_release_entry(pool, p2);
+                if (p3) wpe_view_backend_dmabuf_pool_fdo_dispatch_release_entry(pool, p3);
+            }
+        }
+
+        webkit_web_view_terminate_web_process(view);
+
+        if (t->pendingEglImg && t->exportable) {
             wpe_view_backend_exportable_fdo_egl_dispatch_release_exported_image(t->exportable, t->pendingEglImg);
             t->pendingEglImg = nullptr;
         }
-        if (t->retiredEglImg) {
+        if (t->retiredEglImg && t->exportable) {
             wpe_view_backend_exportable_fdo_egl_dispatch_release_exported_image(t->exportable, t->retiredEglImg);
             t->retiredEglImg = nullptr;
         }
-        if (t->currentEglImg) {
+        if (t->currentEglImg && t->exportable) {
             wpe_view_backend_exportable_fdo_egl_dispatch_release_exported_image(t->exportable, t->currentEglImg);
             t->currentEglImg = nullptr;
         }
@@ -3313,6 +3679,7 @@ static std::string RewriteUrlForMode(const std::string& url, bool wantMobile) {
         t->exportable = nullptr;
         t->eglImgDirty = false;
         t->texDirty = false;
+        t->hasValidFrame = false;
         t->needsFrameComplete = false;
         g_object_unref(view);
     }
@@ -3354,7 +3721,7 @@ static std::string RewriteUrlForMode(const std::string& url, bool wantMobile) {
     void setCinemaMode(bool on) {
         if (cinemaMode == on) return;
         cinemaMode = on;
-        SetBottomBacklightPower(!on);
+        SetUiBacklightPower(!on, swapScreens);
         uint32_t now = SDL_GetTicks();
         lastActivityMs = now;
         lastCinemaTapMs = 0;
@@ -3476,6 +3843,7 @@ static std::string RewriteUrlForMode(const std::string& url, bool wantMobile) {
         const bool lowRam = isProfile1Gb();
         WebKitSettings* ws = webkit_web_view_get_settings(t->webView);
         webkit_settings_set_user_agent(ws, SelectUserAgentForUrl(isTabMobile(t), t->url, dbgUaMode));
+        webkit_settings_set_enable_javascript(ws, (jsEnabled && !t->jsDisabled) ? TRUE : FALSE);
         webkit_settings_set_enable_mediasource(ws, TRUE);
         webkit_settings_set_enable_webaudio(ws, TRUE);
         bool wantWebGl = (dbgWebGlMode == 2) ? true : ((dbgWebGlMode == 1) ? false : !lowRam);
@@ -3583,7 +3951,11 @@ try {
         setenv("NO_AT_BRIDGE", "1", 1);
         setenv("DBUS_SESSION_BUS_ADDRESS", "unix:path=/dev/null", 1);
         setenv("WEBKIT_SKIA_MSAA_SAMPLE_COUNT", "0", 1);
-        setenv("WEBKIT_SKIA_GPU_PAINTING_THREADS", "0", 1);
+        if (!useEgl) {
+            setenv("WEBKIT_SKIA_GPU_PAINTING_THREADS", "0", 1);
+        } else {
+            unsetenv("WEBKIT_SKIA_GPU_PAINTING_THREADS");
+        }
         unsetenv("MESA_SHADER_CACHE_DISABLE");
         unsetenv("MESA_GLSL_CACHE_DISABLE");
         unsetenv("G_SLICE");
@@ -3952,8 +4324,14 @@ try {
                 spatialNav = (v == "1");
             } else if (k == "fps30") {
                 cap30Fps = (v == "1");
+            } else if (k == "js") {
+                jsEnabled = (v != "0");
+            } else if (k == "dbg_power") {
+                dbgPowerMode = static_cast<PowerMode>(std::clamp(std::atoi(v.c_str()), 0, 2));
             } else if (k == "welcome_ver") {
                 welcomeVer = std::atoi(v.c_str());
+            } else if (k == "last_seen_ver") {
+                lastSeenVer = v;
             } else if (k == "dbg_force_1gb") {
                 dbgForce1Gb = (v == "1");
             } else if (k == "dbg_ua") {
@@ -3963,6 +4341,7 @@ try {
             // are intentionally reset to safe Auto defaults.
         }
         showWelcome = (welcomeVer < kWelcomeTargetVer);
+        showWhatsNew = (!showWelcome && lastSeenVer != kAppVersion);
         if (showWelcome) {
             welcomeStep = 0;
             welcomeStepStartMs = SDL_GetTicks();
@@ -4000,7 +4379,10 @@ try {
         f << "perfmon=" << (showPerfMonitor ? "1" : "0") << "\n";
         f << "spatial_nav=" << (spatialNav ? "1" : "0") << "\n";
         f << "fps30=" << (cap30Fps ? "1" : "0") << "\n";
+        f << "js=" << (jsEnabled ? "1" : "0") << "\n";
+        f << "dbg_power=" << static_cast<int>(dbgPowerMode) << "\n";
         f << "welcome_ver=" << welcomeVer << "\n";
+        f << "last_seen_ver=" << lastSeenVer << "\n";
         f << "dbg_force_1gb=" << (dbgForce1Gb ? "1" : "0") << "\n";
         f << "dbg_ua=" << static_cast<int>(dbgUaMode) << "\n";
     }
@@ -4134,21 +4516,30 @@ try {
             std::string url = rest;
             BookmarkUaMode ua = BookmarkUaMode::Default;
             bool autoRd = false;
+            bool noJs = false;
             auto tab2 = rest.find('\t');
             if (tab2 != std::string::npos) {
                 url = rest.substr(0, tab2);
-                std::string rest2 = rest.substr(tab2 + 1);
-                std::string m = rest2;
-                auto tab3 = rest2.find('\t');
-                if (tab3 != std::string::npos) {
-                    m = rest2.substr(0, tab3);
-                    std::string r = rest2.substr(tab3 + 1);
-                    if (r == "R" || r == "1") autoRd = true;
+                std::string flags = rest.substr(tab2 + 1);
+                size_t p = 0;
+                int fi = 0;
+                while (true) {
+                    size_t q = flags.find('\t', p);
+                    std::string tok = flags.substr(p, (q == std::string::npos) ? std::string::npos : q - p);
+                    if (fi == 0) {
+                        if (tok == "M" || tok == "1") ua = BookmarkUaMode::Mobile;
+                        else if (tok == "D" || tok == "2") ua = BookmarkUaMode::Desktop;
+                    } else if (tok == "R" || tok == "1") {
+                        autoRd = true;
+                    } else if (tok == "J") {
+                        noJs = true;
+                    }
+                    if (q == std::string::npos) break;
+                    p = q + 1;
+                    ++fi;
                 }
-                if (m == "M" || m == "1") ua = BookmarkUaMode::Mobile;
-                else if (m == "D" || m == "2") ua = BookmarkUaMode::Desktop;
             }
-            if (!url.empty()) bookmarks.push_back({title, url, ua, autoRd});
+            if (!url.empty()) bookmarks.push_back({title, url, ua, autoRd, noJs});
         }
         if (bookmarks.empty()) {
             bookmarks = {
@@ -4171,11 +4562,12 @@ try {
             std::string cleanTitle = b.title;
             for (char& c : cleanTitle) if (c == '\t' || c == '\n' || c == '\r') c = ' ';
             f << cleanTitle << "\t" << b.url;
-            if (b.uaMode != BookmarkUaMode::Default || b.autoReader) {
+            if (b.uaMode != BookmarkUaMode::Default || b.autoReader || b.noJs) {
                 const char* uaCode = (b.uaMode == BookmarkUaMode::Mobile) ? "M"
                                    : ((b.uaMode == BookmarkUaMode::Desktop) ? "D" : "A");
                 f << "\t" << uaCode;
-                if (b.autoReader) f << "\tR";
+                f << "\t" << (b.autoReader ? "R" : "-");
+                if (b.noJs) f << "\tJ";
             }
             f << "\n";
         }
@@ -4203,6 +4595,12 @@ try {
         std::string t = title.empty() ? ExtractDomain(url) : title;
         history.insert(history.begin(), {t, url});
         if (history.size() > 40) history.resize(40);
+        historyDirty = true;
+    }
+
+    void flushHistoryNow() {
+        if (!historyDirty) return;
+        historyDirty = false;
         fs::create_directories(dataDir);
         std::ofstream f(dataDir + "/history.txt", std::ios::trunc);
         for (const auto& h : history) {
@@ -4212,14 +4610,22 @@ try {
         }
     }
 
-    void saveSession() {
+    void saveSession(bool flushNow = false) {
         if (tabs.empty()) return;
+        sessionDirty = true;
+        if (!flushNow) return;
+        sessionDirty = false;
         fs::create_directories(dataDir);
         std::ofstream f(dataDir + "/session.txt", std::ios::trunc);
         f << "active=" << activeTabIdx << "\n";
         for (const WebTab* t : tabs) {
             if (!t->url.empty()) f << t->url << "\n";
         }
+    }
+
+    void flushPendingDiskWrites() {
+        if (sessionDirty) saveSession(true);
+        if (historyDirty) flushHistoryNow();
     }
 
     void restoreSessionOrDefault() {
@@ -4343,25 +4749,35 @@ try {
         url = RewriteUrlForMode(url, isTabMobile(t));
         t->readerModeActive = false;
         t->pendingAutoReader = forcedAutoReader || findBookmarkAutoReader(url);
+        t->jsDisabled = findBookmarkNoJs(url);
         t->readerOrigUrl.clear();
         const bool domainChanged = (!t->url.empty() && ExtractDomain(t->url) != ExtractDomain(url));
         if (domainChanged) {
             t->hasSiteColor = false;
         }
-        // Profile 1GB (no swap): recycle WPEWebProcess on domain change or high RSS (>260MB) to release fragmented JS/Skia heap!
+        // Profile 1GB (no swap): recycle WPEWebProcess on domain change or high RSS (>260MB) to release fragmented JS/Skia heap
+        // without destroying WebKitWebView/EGL exportable mid-frame (fixes RG DS+ SIGABRT on cross-domain navigation!).
         if (isProfile1Gb() && !t->is_hibernated && t->webView && !t->url.empty() &&
             (domainChanged || GetWpeWebProcessRssMb() > 260)) {
-            std::fprintf(stderr, "[mem] Recycling WebView in-tab (domainChanged=%d) -> %s\n",
+            std::fprintf(stderr, "[mem] Recycling WPEWebProcess in-tab (domainChanged=%d) -> %s\n",
                          domainChanged ? 1 : 0, url.c_str());
-            hibernateTab(t);
+            t->intentionalRecycle = true;
+            webkit_web_view_stop_loading(t->webView);
+            webkit_web_view_terminate_web_process(t->webView);
+            malloc_trim(0);
+            LogMemoryTelemetry("RecycleWebProcess", t->url);
+            WebKitSettings* ws = webkit_web_view_get_settings(t->webView);
+            webkit_settings_set_user_agent(ws, SelectUserAgentForUrl(isTabMobile(t), url, dbgUaMode));
+            webkit_settings_set_enable_javascript(ws, (jsEnabled && !t->jsDisabled) ? TRUE : FALSE);
             t->url = url;
-            wakeTab(t);
+            webkit_web_view_load_uri(t->webView, url.c_str());
         } else if (t->is_hibernated || !t->webView) {
             t->url = url;
             wakeTab(t);
         } else if (t->webView) {
             WebKitSettings* ws = webkit_web_view_get_settings(t->webView);
             webkit_settings_set_user_agent(ws, SelectUserAgentForUrl(isTabMobile(t), url, dbgUaMode));
+            webkit_settings_set_enable_javascript(ws, (jsEnabled && !t->jsDisabled) ? TRUE : FALSE);
             t->url = url;
             webkit_web_view_load_uri(t->webView, url.c_str());
         }
@@ -4389,23 +4805,37 @@ try {
         t->loadProgress = 0.08;
         t->lastActiveMs = SDL_GetTicks();
 
-        if (useEgl) {
-            t->exportable = wpe_view_backend_exportable_fdo_egl_create(
-                &kFdoEglClient, t, static_cast<uint32_t>(g_webW), static_cast<uint32_t>(g_webH));
+        WebKitWebViewBackend* wkBackend = nullptr;
+        if (useDmabufPool) {
+            t->dmabufPool = wpe_view_backend_dmabuf_pool_fdo_create(
+                &kDmabufPoolClient, t, static_cast<uint32_t>(g_webW), static_cast<uint32_t>(g_webH));
+            t->wpeBackend = wpe_view_backend_dmabuf_pool_fdo_get_view_backend(t->dmabufPool);
+            if (t->wpeBackend) {
+                wpe_view_backend_dispatch_set_size(t->wpeBackend, static_cast<uint32_t>(g_webW), static_cast<uint32_t>(g_webH));
+            }
+            wkBackend = webkit_web_view_backend_new(
+                t->wpeBackend,
+                SafeDestroyDmabufPool,
+                t->dmabufPool
+            );
         } else {
-            t->exportable = wpe_view_backend_exportable_fdo_create(
-                &kFdoClient, t, static_cast<uint32_t>(g_webW), static_cast<uint32_t>(g_webH));
+            if (useEgl) {
+                t->exportable = wpe_view_backend_exportable_fdo_egl_create(
+                    &kFdoEglClient, t, static_cast<uint32_t>(g_webW), static_cast<uint32_t>(g_webH));
+            } else {
+                t->exportable = wpe_view_backend_exportable_fdo_create(
+                    &kFdoClient, t, static_cast<uint32_t>(g_webW), static_cast<uint32_t>(g_webH));
+            }
+            t->wpeBackend = wpe_view_backend_exportable_fdo_get_view_backend(t->exportable);
+            if (t->wpeBackend) {
+                wpe_view_backend_dispatch_set_size(t->wpeBackend, static_cast<uint32_t>(g_webW), static_cast<uint32_t>(g_webH));
+            }
+            wkBackend = webkit_web_view_backend_new(
+                t->wpeBackend,
+                reinterpret_cast<GDestroyNotify>(wpe_view_backend_exportable_fdo_destroy),
+                t->exportable
+            );
         }
-        t->wpeBackend = wpe_view_backend_exportable_fdo_get_view_backend(t->exportable);
-        if (t->wpeBackend) {
-            wpe_view_backend_dispatch_set_size(t->wpeBackend, static_cast<uint32_t>(g_webW), static_cast<uint32_t>(g_webH));
-        }
-
-        WebKitWebViewBackend* wkBackend = webkit_web_view_backend_new(
-            t->wpeBackend,
-            reinterpret_cast<GDestroyNotify>(wpe_view_backend_exportable_fdo_destroy),
-            t->exportable
-        );
         t->webView = WEBKIT_WEB_VIEW(g_object_new(
             WEBKIT_TYPE_WEB_VIEW,
             "backend", wkBackend,
@@ -4476,9 +4906,14 @@ try {
         bool openStart = (!lazyHibernated && url.empty() && useStartPage && hasGl);
         std::string targetUrl = openStart ? "" : (url.empty() ? SearchEngineHome(searchEngine) : url);
         auto* t = new WebTab();
+        {
+            std::lock_guard<std::mutex> lk(g_dmabufMtx);
+            g_liveTabs.insert(t);
+        }
         t->id = nextTabId++;
         t->url = targetUrl;
         t->uaOverride = findBookmarkUaMode(targetUrl);
+        t->jsDisabled = findBookmarkNoJs(targetUrl);
         std::string dom = ExtractDomain(targetUrl);
         t->title = (!dom.empty() && lazyHibernated) ? dom : S(lang).newTab;
         t->zoomPct = defaultZoomPct;
@@ -4542,6 +4977,10 @@ try {
         WebTab* t = tabs[idx];
         tabs.erase(tabs.begin() + idx);
         teardownTabView(t);
+        {
+            std::lock_guard<std::mutex> lk(g_dmabufMtx);
+            g_liveTabs.erase(t);
+        }
         if (t->texId) glDeleteTextures(1, &t->texId);
         delete t;
         malloc_trim(0);
@@ -5109,6 +5548,7 @@ static void OnLoadFailed(WebKitWebView* view, WebKitLoadEvent, gchar* failingUri
     auto* app = static_cast<AppState*>(userData);
     WebTab* t = app ? FindTabByView(app, view) : nullptr;
     if (t && t->is_hibernated) return;
+    if (t && t->intentionalRecycle) return;
     if (t && t->showStartPage && t->startPageLoading) {
         t->startPageLoading = false;
         t->loading = false;
@@ -5125,6 +5565,10 @@ static void OnWebProcessTerminated(WebKitWebView* view, WebKitWebProcessTerminat
     auto* app = static_cast<AppState*>(userData);
     WebTab* t = app ? FindTabByView(app, view) : nullptr;
     if (t && t->is_hibernated) return;
+    if (t && t->intentionalRecycle) {
+        t->intentionalRecycle = false;
+        return;
+    }
     uint32_t now = SDL_GetTicks();
     std::fprintf(stderr, "[wpe] WebProcess terminated! reason=%d\n", static_cast<int>(reason));
     LogMemoryTelemetry("WebProcessTerminated", t ? t->url : "");
@@ -5163,6 +5607,7 @@ static void OnLoadChanged(WebKitWebView* view, WebKitLoadEvent event, gpointer u
     if (!t || t->is_hibernated) return;
     t->loading = (event != WEBKIT_LOAD_FINISHED);
     if (event == WEBKIT_LOAD_COMMITTED || event == WEBKIT_LOAD_FINISHED) {
+        t->intentionalRecycle = false;
         app->applyVideoAspectToView(view);
     }
     if (event == WEBKIT_LOAD_FINISHED) {
@@ -6320,6 +6765,70 @@ static void DrawWelcomeTop(AppState& app) {
     dl->AddText(fReg, Sx(15.0f), ImVec2((W - stSz.x) * 0.5f, H - Sx(42.0f)), mutCol, stepLbl);
 }
 
+static void DrawWhatsNewTop(AppState& app) {
+    EnsureAppIconTexture(app);
+    ImDrawList* dl = ImGui::GetBackgroundDrawList();
+    const auto& acc = kAccents[app.accentIdx];
+    const bool dark = app.isDarkUi();
+    const Lang L = app.lang;
+    const float W = static_cast<float>(g_panelW);
+    const float H = static_cast<float>(g_panelH);
+
+    ImVec4 bgBase = dark ? ImVec4(0.075f, 0.080f, 0.098f, 1.0f) : ImVec4(0.965f, 0.968f, 0.980f, 1.0f);
+    ImVec4 bgTL = MixColor(bgBase, acc.color, dark ? 0.16f : 0.08f);
+    ImVec4 bgBR = MixColor(bgBase, acc.color, dark ? 0.08f : 0.04f);
+    dl->AddRectFilledMultiColor(
+        ImVec2(0, 0), ImVec2(W, H),
+        ImGui::ColorConvertFloat4ToU32(bgTL),
+        ImGui::ColorConvertFloat4ToU32(bgBase),
+        ImGui::ColorConvertFloat4ToU32(bgBR),
+        ImGui::ColorConvertFloat4ToU32(bgBase)
+    );
+
+    ImFont* fBold = app.fontBold ? app.fontBold : ImGui::GetFont();
+    ImFont* fReg  = app.fontRegular ? app.fontRegular : ImGui::GetFont();
+    ImU32 inkCol = dark ? IM_COL32(246, 248, 255, 255) : IM_COL32(24, 26, 34, 255);
+    ImU32 mutCol = dark ? IM_COL32(170, 176, 198, 255) : IM_COL32(88, 92, 110, 255);
+    ImU32 accU32 = ImGui::ColorConvertFloat4ToU32(acc.color);
+
+    const float iconSz = Sx(112.0f);
+    const float cx = W * 0.5f;
+    const float iconCy = H * 0.31f;
+    dl->AddCircleFilled(ImVec2(cx, iconCy), iconSz * 0.62f,
+                        ImGui::ColorConvertFloat4ToU32(ImVec4(acc.color.x, acc.color.y, acc.color.z, 0.14f)), 32);
+    if (app.appIconTex) {
+        dl->AddImage(static_cast<ImTextureID>(app.appIconTex),
+                     ImVec2(cx - iconSz * 0.5f, iconCy - iconSz * 0.5f),
+                     ImVec2(cx + iconSz * 0.5f, iconCy + iconSz * 0.5f));
+    }
+
+    const char* title = Tr(L, "Novidades da Atualização", "What's New", "Novedades",
+                           "Что нового", "Nouveautés", "Neuigkeiten");
+    ImVec2 ts = fBold->CalcTextSizeA(Sx(30.0f), FLT_MAX, 0.0f, title);
+    dl->AddText(fBold, Sx(30.0f), ImVec2((W - ts.x) * 0.5f, H * 0.54f), inkCol, title);
+
+    char verBadge[32];
+    std::snprintf(verBadge, sizeof(verBadge), "BananaBrowser v%s", kAppVersion);
+    ImVec2 vs = fBold->CalcTextSizeA(Sx(18.0f), FLT_MAX, 0.0f, verBadge);
+    float pillW = vs.x + Sx(28.0f);
+    float pillH = Sx(34.0f);
+    ImVec2 pMin((W - pillW) * 0.5f, H * 0.65f);
+    ImVec2 pMax(pMin.x + pillW, pMin.y + pillH);
+    dl->AddRectFilled(pMin, pMax, accU32, Sx(17.0f));
+    dl->AddText(fBold, Sx(18.0f),
+                ImVec2(pMin.x + (pillW - vs.x) * 0.5f, pMin.y + (pillH - vs.y) * 0.5f),
+                ImGui::ColorConvertFloat4ToU32(acc.textOnAccent), verBadge);
+
+    const char* sub = Tr(L, "Veja abaixo as melhorias e correções desta versão",
+                         "Check below what changed in this release",
+                         "Mira abajo las mejoras y correcciones de esta versión",
+                         "Ниже список улучшений и исправлений этой версии",
+                         "Découvrez ci-dessous les nouveautés de cette version",
+                         "Unten findest du alle Neuerungen dieser Version");
+    ImVec2 ss = fReg->CalcTextSizeA(Sx(15.0f), FLT_MAX, 0.0f, sub);
+    dl->AddText(fReg, Sx(15.0f), ImVec2((W - ss.x) * 0.5f, H * 0.79f), mutCol, sub);
+}
+
 static void DrawSettingsCategoryIcon(ImDrawList* dl, ImVec2 c, float sz, int kind, ImU32 col) {
     float r = sz * 0.44f;
     float th = std::max(1.8f, sz * 0.075f);
@@ -6458,22 +6967,55 @@ static void DrawSettingsTop(AppState& app) {
 
 void DrawTopScreen(AppState& app) {
     WebTab* tab = app.currentTab();
-    if (tab->eglImgDirty && tab->pendingEglImg && tab->texId && g_glEGLImageTargetTexture2DOES) {
-        if (tab->retiredEglImg) {
-            wpe_view_backend_exportable_fdo_egl_dispatch_release_exported_image(tab->exportable, tab->retiredEglImg);
+    if (tab->eglImgDirty && tab->texId && g_glEGLImageTargetTexture2DOES) {
+        struct wpe_dmabuf_pool_entry* oldRetired = nullptr;
+        struct wpe_view_backend_dmabuf_pool_fdo* pool = nullptr;
+        EGLImageKHR imgToBind = EGL_NO_IMAGE_KHR;
+        bool handledDmabuf = false;
+        {
+            std::lock_guard<std::mutex> lk(g_dmabufMtx);
+            if (tab->pendingDmabufEntry) {
+                handledDmabuf = true;
+                oldRetired = tab->retiredDmabufEntry;
+                pool = tab->dmabufPool;
+                tab->retiredDmabufEntry = tab->currentDmabufEntry;
+                tab->currentDmabufEntry = tab->pendingDmabufEntry;
+                tab->pendingDmabufEntry = nullptr;
+                tab->eglImgDirty = false;
+                auto* ed = static_cast<DmabufEntryData*>(wpe_dmabuf_pool_entry_get_user_data(tab->currentDmabufEntry));
+                if (ed) imgToBind = ed->eglImg;
+            }
         }
-        tab->retiredEglImg = tab->currentEglImg;
-        tab->currentEglImg = tab->pendingEglImg;
-        tab->pendingEglImg = nullptr;
-        tab->eglImgDirty = false;
+        if (handledDmabuf) {
+            if (oldRetired && pool) {
+                wpe_view_backend_dmabuf_pool_fdo_dispatch_release_entry(pool, oldRetired);
+            }
+            if (imgToBind != EGL_NO_IMAGE_KHR) {
+                glBindTexture(GL_TEXTURE_2D, tab->texId);
+                g_glEGLImageTargetTexture2DOES(GL_TEXTURE_2D, imgToBind);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+                glBindTexture(GL_TEXTURE_2D, 0);
+            }
+        } else if (tab->pendingEglImg) {
+            if (tab->retiredEglImg) {
+                wpe_view_backend_exportable_fdo_egl_dispatch_release_exported_image(tab->exportable, tab->retiredEglImg);
+            }
+            tab->retiredEglImg = tab->currentEglImg;
+            tab->currentEglImg = tab->pendingEglImg;
+            tab->pendingEglImg = nullptr;
+            tab->eglImgDirty = false;
 
-        glBindTexture(GL_TEXTURE_2D, tab->texId);
-        g_glEGLImageTargetTexture2DOES(GL_TEXTURE_2D, wpe_fdo_egl_exported_image_get_egl_image(tab->currentEglImg));
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-        glBindTexture(GL_TEXTURE_2D, 0);
+            glBindTexture(GL_TEXTURE_2D, tab->texId);
+            g_glEGLImageTargetTexture2DOES(GL_TEXTURE_2D, wpe_fdo_egl_exported_image_get_egl_image(tab->currentEglImg));
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+            glBindTexture(GL_TEXTURE_2D, 0);
+        }
     } else if (tab->texDirty && tab->texId) {
         GLenum fmt = g_hasBgraExt ? GL_BGRA_EXT : GL_RGBA;
         glBindTexture(GL_TEXTURE_2D, tab->texId);
@@ -6485,10 +7027,15 @@ void DrawTopScreen(AppState& app) {
     ImDrawList* bg = ImGui::GetBackgroundDrawList();
     if (app.showWelcome) {
         DrawWelcomeTop(app);
+    } else if (app.showWhatsNew) {
+        DrawWhatsNewTop(app);
     } else if (!app.cinemaMode && app.mode == DeckMode::Settings) {
         DrawSettingsTop(app);
     } else if (tab->showStartPage) {
         DrawStartPage(app);
+    } else if (!tab->hasValidFrame) {
+        ImU32 fillCol = app.isDarkUi() ? IM_COL32(18, 20, 26, 255) : IM_COL32(242, 244, 248, 255);
+        bg->AddRectFilled(ImVec2(0.0f, 0.0f), ImVec2(static_cast<float>(g_panelW), static_cast<float>(g_panelH)), fillCol);
     } else {
         bg->AddImage(static_cast<ImTextureID>(tab->texId),
                      ImVec2(0.0f, 0.0f), ImVec2(static_cast<float>(g_panelW), static_cast<float>(g_panelH)));
@@ -7306,10 +7853,11 @@ void DrawLibrary(AppState& app) {
             const float fullW = ImGui::GetContentRegionAvail().x;
             const float rowH = Sx(70.0f);
             const float btnH = Sx(42.0f);
-            const float btnGap = Sx(8.0f);
-            const float delW = Sx(46.0f);
-            const float rdW  = Sx(96.0f);
-            const float uaW  = Sx(74.0f);
+            const float btnGap = Sx(6.0f);
+            const float delW = Sx(44.0f);
+            const float rdW  = Sx(82.0f);
+            const float uaW  = Sx(66.0f);
+            const float jsW  = Sx(72.0f);
             const float favSz = Sx(38.0f);
             ImDrawList* dl = ImGui::GetWindowDrawList();
             ImFont* fTitle = app.fontBold ? app.fontBold : (app.fontRegular ? app.fontRegular : ImGui::GetFont());
@@ -7326,6 +7874,12 @@ void DrawLibrary(AppState& app) {
             auto toggleBmReader = [&](size_t idx) {
                 auto& bm = app.bookmarks[idx];
                 bm.autoReader = !bm.autoReader;
+                app.saveBookmarks();
+            };
+
+            auto toggleBmJs = [&](size_t idx) {
+                auto& bm = app.bookmarks[idx];
+                bm.noJs = !bm.noJs;
                 app.saveBookmarks();
             };
 
@@ -7347,6 +7901,8 @@ void DrawLibrary(AppState& app) {
                 ImVec2 rdMax(rdMin.x + rdW, btnY + btnH);
                 ImVec2 uaMin(rdMin.x - uaW - btnGap, btnY);
                 ImVec2 uaMax(uaMin.x + uaW, btnY + btnH);
+                ImVec2 jsMin(uaMin.x - jsW - btnGap, btnY);
+                ImVec2 jsMax(jsMin.x + jsW, btnY + btnH);
 
                 bool clicked = ImGui::InvisibleButton("##bm_row", ImVec2(fullW, rowH));
                 bool held = ImGui::IsItemActive();
@@ -7383,6 +7939,7 @@ void DrawLibrary(AppState& app) {
                 const BookmarkUaMode um = app.bookmarks[i].uaMode;
                 const char* uaShort = (um == BookmarkUaMode::Mobile) ? "MOB"
                                     : ((um == BookmarkUaMode::Desktop) ? "PC" : "AUTO");
+                drawActionBtn(jsMin, jsMax, app.bookmarks[i].noJs ? "JS OFF" : "JS ON", Sx(15.0f), app.bookmarks[i].noJs);
                 drawActionBtn(uaMin, uaMax, uaShort, Sx(16.0f), um != BookmarkUaMode::Default);
                 drawActionBtn(rdMin, rdMax, rdShort, Sx(16.0f), app.bookmarks[i].autoReader);
                 drawActionBtn(delMin, delMax, "", Sx(17.5f), false);
@@ -7398,7 +7955,7 @@ void DrawLibrary(AppState& app) {
                 ImU32 tCol = ImGui::ColorConvertFloat4ToU32(sel ? acc.textOnAccent : pal.ink);
                 ImU32 dCol = ImGui::ColorConvertFloat4ToU32(sel ? acc.textOnAccent : pal.muted);
                 const float textLeft = pos.x + Sx(12.0f) + favSz + Sx(12.0f);
-                const float textRight = uaMin.x - Sx(10.0f);
+                const float textRight = jsMin.x - Sx(10.0f);
                 std::string titleTxt = TruncateUtf8(app.bookmarks[i].title, 30);
                 std::string domTxt = TruncateUtf8(ExtractDomain(app.bookmarks[i].url), 34);
 
@@ -7421,6 +7978,10 @@ void DrawLibrary(AppState& app) {
                                mp.y >= uaMin.y - Sx(4.0f) && mp.y <= uaMax.y + Sx(4.0f)) {
                         app.libRowIdx = static_cast<int>(i);
                         cycleBmUa(i);
+                    } else if (mp.x >= jsMin.x - Sx(3.0f) && mp.x < uaMin.x - Sx(3.0f) &&
+                               mp.y >= jsMin.y - Sx(4.0f) && mp.y <= jsMax.y + Sx(4.0f)) {
+                        app.libRowIdx = static_cast<int>(i);
+                        toggleBmJs(i);
                     } else {
                         app.libRowIdx = static_cast<int>(i);
                         app.navigate(app.bookmarks[i].url, app.bookmarks[i].uaMode, app.bookmarks[i].autoReader);
@@ -7850,6 +8411,19 @@ void DrawSettings(AppState& app) {
                  "Ограничивает разрешение YouTube (360p экономит ЦП/ОЗУ, 480p — нативно, Auto — по сети).",
                  "Limite la résolution YouTube (360p économe, 480p natif, Auto selon le réseau).",
                  "Begrenzt die YouTube-Auflösung (360p spart CPU/RAM, 480p nativ, Auto nach Netz).")});
+        rows.push_back({"JavaScript", app.jsEnabled ? onTxt : offTxt, true, [&](int) {
+            app.jsEnabled = !app.jsEnabled;
+            app.applySettingsToAllTabs(false);
+            app.saveSettings();
+            if (!app.tabs.empty() && app.currentTab()->webView && !app.currentTab()->url.empty()) {
+                webkit_web_view_reload(app.currentTab()->webView);
+            }
+        }, Tr(L, "Habilita ou desabilita o JavaScript globalmente (você também pode desabilitar por favorito na Biblioteca).",
+                 "Enables or disables JavaScript globally (you can also disable it per bookmark in Library).",
+                 "Habilita o deshabilita JavaScript globalmente (también configurable por favorito).",
+                 "Включает или отключает JavaScript глобально (также настраивается для каждой закладки).",
+                 "Active ou désactive JavaScript globalement (aussi réglable par favori).",
+                 "Aktiviert oder deaktiviert JavaScript global (auch pro Lesezeichen einstellbar).")});
         rows.push_back({str.liteModeTitle, app.liteMode ? onTxt : offTxt, true, [&](int) {
             app.liteMode = !app.liteMode;
             app.applyAdBlockState();
@@ -8110,6 +8684,23 @@ void DrawSettings(AppState& app) {
                  "Переключает User-Agent: Auto (Linux для YouTube, Safari для остальных), Linux, Safari или Smart TV.",
                  "Force le User-Agent envoyé aux sites : Auto, Linux, Safari ou Smart TV.",
                  "Überschreibt den User-Agent: Auto, Linux, Safari oder Smart TV.")});
+        const char* pwrLbl = (app.dbgPowerMode == PowerMode::MaxPerf)
+                               ? Tr(L, "Desempenho", "Max Perf", "Rendimiento", "Макс.", "Performance", "Leistung")
+                               : ((app.dbgPowerMode == PowerMode::Eco)
+                                    ? Tr(L, "Economia", "Power Save", "Ahorro", "Эко", "Économie", "Eco")
+                                    : "Auto");
+        rows.push_back({Tr(L, "Perfil de Energia (CPU/GPU)", "Power Profile (CPU/GPU)", "Perfil de Energía", "Профиль питания", "Profil d'énergie", "Energieprofil"),
+                        pwrLbl, true, [&](int dir) {
+            int cur = static_cast<int>(app.dbgPowerMode);
+            app.dbgPowerMode = static_cast<PowerMode>((cur + dir + 3) % 3);
+            app.cpuBoost.applyMode(app.dbgPowerMode, SDL_GetTicks());
+            app.saveSettings();
+        }, Tr(L, "Auto reduz clocks em páginas paradas para não esquentar e sobe na hora ao rolar/ver vídeo; Desempenho trava no máximo; Economia prioriza bateria.",
+                 "Auto idles clocks on static pages to stay cool and boosts instantly on scroll/video; Max Perf locks max clocks; Power Save prioritizes battery.",
+                 "Auto reduce frecuencia en reposo para enfriar y sube al desplazarse o ver video.",
+                 "Auto снижает частоты в простое и мгновенно ускоряет при прокрутке и видео.",
+                 "Auto réduit la fréquence au repos pour refroidir et accélère lors du défilement/vidéo.",
+                 "Auto senkt den Takt im Leerlauf gegen Wärme und boostet sofort beim Scrollen/Video.")});
         rows.push_back({Tr(L, "Monitor de desempenho", "Performance monitor", "Monitor de rendimiento", "Монитор ресурсов", "Moniteur de performances", "Leistungsmonitor"), app.showPerfMonitor ? onTxt : offTxt, true, [&](int) {
             app.showPerfMonitor = !app.showPerfMonitor;
             app.saveSettings();
@@ -8239,6 +8830,18 @@ void DrawSettings(AppState& app) {
                               "Общий объём физической ОЗУ устройства.",
                               "Mémoire RAM physique totale détectée sur la console.",
                               "Erkannter physischer Gesamtspeicher des Geräts.")});
+        rows.push_back({Tr(L, "Novidades da versão", "What's New", "Novedades", "Что нового", "Nouveautés", "Neuigkeiten"),
+                        "▶", false, [&](int) {
+            app.showWhatsNew = true;
+            app.mode = DeckMode::Keyboard;
+            app.markTopDirty(3);
+            app.markBottomDirty(3);
+        }, Tr(L, "Exibe a lista de novos recursos, melhorias e correções desta versão.",
+                 "Shows the list of new features, improvements, and fixes in this release.",
+                 "Muestra la lista de novedades y correcciones de esta versión.",
+                 "Показывает список новых функций и исправлений этой версии.",
+                 "Affiche la liste des nouveautés et correctifs de cette version.",
+                 "Zeigt alle neuen Funktionen und Korrekturen dieser Version.")});
     }
 
     const int nRows = static_cast<int>(rows.size());
@@ -8334,12 +8937,153 @@ void DrawSettings(AppState& app) {
 
 static void FinishWelcomeOnboarding(AppState& app) {
     app.welcomeVer = AppState::kWelcomeTargetVer;
+    app.lastSeenVer = kAppVersion;
     app.showWelcome = false;
+    app.showWhatsNew = false;
     app.welcomeReturnAfterName = false;
     app.applySettingsToAllTabs(false);
     app.applyAdBlockState();
     app.saveSettings();
+    app.markTopDirty(3);
     app.markBottomDirty(3);
+}
+
+static void DismissWhatsNew(AppState& app) {
+    app.lastSeenVer = kAppVersion;
+    app.showWhatsNew = false;
+    app.saveSettings();
+    app.markTopDirty(3);
+    app.markBottomDirty(3);
+}
+
+void DrawWhatsNewBottom(AppState& app) {
+    const Lang L = app.lang;
+    const BananaPalette pal = GetEffectivePalette(app);
+    const ActiveAccent acc = GetActiveAccent(app);
+    const bool dark = app.isDarkUi();
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    ImFont* fBold = app.fontBold ? app.fontBold : ImGui::GetFont();
+    ImFont* fReg  = app.fontRegular ? app.fontRegular : ImGui::GetFont();
+
+    const float fullW = ImGui::GetContentRegionAvail().x;
+    const float hdrH = Sx(34.0f);
+    {
+        ImVec2 p = ImGui::GetCursorScreenPos();
+        DrawBananaBox(dl, p, ImVec2(p.x + fullW, p.y + hdrH), Sx(10.0f),
+                      pal.panelBand, pal.panelBody, pal.panelLow, pal.edge, pal.shadow, 1.7f);
+        char hdr[64];
+        std::snprintf(hdr, sizeof(hdr), "%s — v%s",
+                      Tr(L, "Novidades", "What's New", "Novedades", "Что нового", "Nouveautés", "Neuigkeiten"),
+                      kAppVersion);
+        ImVec2 hs = fBold->CalcTextSizeA(Sx(16.0f), FLT_MAX, 0.0f, hdr);
+        dl->AddText(fBold, Sx(16.0f),
+                    ImVec2(p.x + Sx(14.0f), p.y + (hdrH - hs.y) * 0.5f),
+                    ImGui::ColorConvertFloat4ToU32(pal.ink), hdr);
+        ImGui::Dummy(ImVec2(fullW, hdrH));
+    }
+
+    ImGui::Dummy(ImVec2(0, Sx(4.0f)));
+    const float footerH = Sx(38.0f);
+    const float bodyH = std::max(Sx(120.0f), ImGui::GetContentRegionAvail().y - footerH - Sx(8.0f));
+    ImGui::BeginChild("WhatsNewBody", ImVec2(fullW, bodyH), false);
+    HandleTouchDragScroll(app, true, false);
+    if (std::abs(app.whatsNewScrollDelta) > 0.1f) {
+        ImGui::SetScrollY(std::clamp(ImGui::GetScrollY() + app.whatsNewScrollDelta, 0.0f, ImGui::GetScrollMaxY()));
+        app.whatsNewScrollDelta = 0.0f;
+    }
+
+    enum class WnKind { Perf, New, Fix };
+    struct WnItem { WnKind kind; const char* text; };
+    const WnItem items[] = {
+        {WnKind::Perf, Tr(L, "Renderização zero-copy DMA-BUF nativa na GPU (mais fluidez em sites e vídeos).",
+                             "Native zero-copy GPU DMA-BUF rendering (smoother browsing and video).",
+                             "Renderizado zero-copy DMA-BUF nativo en GPU (mayor fluidez en sitios y vídeo).",
+                             "Нативный zero-copy DMA-BUF на GPU (плавнее сайты и видео).",
+                             "Rendu GPU DMA-BUF zero-copy natif (navigation et vidéo plus fluides).",
+                             "Natives Zero-Copy-GPU-DMA-BUF-Rendering (flüssigeres Surfen & Video).")},
+        {WnKind::Perf, Tr(L, "Controle dinâmico de CPU e GPU no modo Auto (esquenta menos e economiza bateria).",
+                             "Dynamic Auto CPU & GPU power scaling (cooler handheld, better battery).",
+                             "Control dinámico de CPU y GPU en modo Auto (menos calor y más batería).",
+                             "Динамическое управление CPU/GPU в режиме Auto (меньше нагрев и расход батареи).",
+                             "Gestion dynamique CPU/GPU en mode Auto (moins de chauffe et plus d'autonomie).",
+                             "Dynamische Auto-CPU/GPU-Steuerung (kühler und längere Akkulaufzeit).")},
+        {WnKind::Perf, Tr(L, "Rolagem cinética suavizada a 60 Hz e gravação otimizada no cartão SD.",
+                             "Smoother 60 Hz kinetic scrolling and reduced SD card writes.",
+                             "Desplazamiento cinético a 60 Hz más suave y menos escrituras en la SD.",
+                             "Плавная кинетическая прокрутка 60 Гц и меньше записей на SD-карту.",
+                             "Défilement cinétique 60 Hz fluidifié et moins d'écritures sur la carte SD.",
+                             "Flüssigeres 60-Hz-Scrollen und weniger Schreibzugriffe auf die SD-Karte.")},
+        {WnKind::New,  Tr(L, "Controle de JavaScript global (Configurações) e por favorito (JS ON / OFF).",
+                             "Global JavaScript toggle (Settings) and per-bookmark JS ON / OFF.",
+                             "Control de JavaScript global (Ajustes) y por marcador (JS ON / OFF).",
+                             "Переключатель JavaScript глобально (Настройки) и для каждой закладки.",
+                             "Contrôle JavaScript global (Paramètres) et par favori (JS ON / OFF).",
+                             "JavaScript global (Einstellungen) und pro Lesezeichen (JS ON / OFF).")},
+        {WnKind::New,  Tr(L, "Novo Perfil de Energia (Auto / Desempenho / Economia) em Configurações → Debug.",
+                             "New Power Profile (Auto / Max Perf / Power Save) in Settings → Debug.",
+                             "Nuevo Perfil de Energía (Auto / Rendimiento / Ahorro) en Ajustes → Debug.",
+                             "Новый профиль питания (Auto / Макс. / Эко) в Настройки → Отладка.",
+                             "Nouveau Profil d'énergie (Auto / Performance / Économie) dans Paramètres → Debug.",
+                             "Neues Energieprofil (Auto / Leistung / Eco) unter Einstellungen → Debug.")},
+        {WnKind::Fix,  Tr(L, "Corrigido fechamento ao fechar abas e ao trocar de domínio no RG DS+ (1 GB).",
+                             "Fixed crash when closing tabs and switching domains on RG DS+ (1 GB).",
+                             "Corregido cierre al cerrar pestañas y cambiar de dominio en RG DS+ (1 GB).",
+                             "Исправлен вылет при закрытии вкладок и смене домена на RG DS+ (1 ГБ).",
+                             "Corrigé un crash en fermant un onglet ou en changeant de domaine sur RG DS+ (1 Go).",
+                             "Absturz beim Schließen von Tabs und Domainwechsel auf RG DS+ (1 GB) behoben.")},
+        {WnKind::Fix,  Tr(L, "Corrigida rolagem após vídeos no Telegram Web e L2 com telas trocadas (L1+R1).",
+                             "Fixed Telegram Web scroll lock after video and L2 backlight when swapped (L1+R1).",
+                             "Corregido bloqueo de scroll en Telegram Web y L2 con pantallas invertidas (L1+R1).",
+                             "Исправлена прокрутка после видео в Telegram Web и L2 при смене экранов (L1+R1).",
+                             "Corrigé le défilement après vidéo sur Telegram Web et L2 avec écrans inversés.",
+                             "Scroll-Sperre nach Telegram-Web-Videos und L2 bei getauschten Bildschirmen behoben.")}
+    };
+
+    const float listW = ImGui::GetContentRegionAvail().x;
+    const float tagW = Sx(56.0f);
+    const float padX = Sx(10.0f);
+    const float padY = Sx(8.0f);
+    const float textXOff = padX + tagW + Sx(10.0f);
+    const float wrapW = std::max(Sx(100.0f), listW - textXOff - padX);
+
+    for (size_t i = 0; i < sizeof(items) / sizeof(items[0]); ++i) {
+        if (i > 0) ImGui::Dummy(ImVec2(0, Sx(6.0f) - ImGui::GetStyle().ItemSpacing.y));
+        const char* tagTxt = (items[i].kind == WnKind::Perf) ? "PERF"
+                           : ((items[i].kind == WnKind::New)
+                                ? Tr(L, "NOVO", "NEW", "NUEVO", "НОВОЕ", "NEUF", "NEU")
+                                : "FIX");
+        ImVec4 tagBg = (items[i].kind == WnKind::Perf) ? ImVec4(0.16f, 0.58f, 0.88f, 1.0f)
+                     : ((items[i].kind == WnKind::New) ? ImVec4(0.20f, 0.66f, 0.36f, 1.0f)
+                                                       : ImVec4(0.86f, 0.48f, 0.16f, 1.0f));
+        ImVec2 ts = fReg->CalcTextSizeA(Sx(14.5f), FLT_MAX, wrapW, items[i].text);
+        float cardH = std::max(Sx(42.0f), ts.y + padY * 2.0f);
+        ImVec2 p = ImGui::GetCursorScreenPos();
+        DrawBananaBox(dl, p, ImVec2(p.x + listW, p.y + cardH), Sx(9.0f),
+                      pal.panelBand, pal.panelBody, pal.panelLow, pal.edge, pal.shadow, 1.5f);
+        float tagH = Sx(22.0f);
+        ImVec2 tMin(p.x + padX, p.y + (cardH - tagH) * 0.5f);
+        ImVec2 tMax(tMin.x + tagW, tMin.y + tagH);
+        dl->AddRectFilled(tMin, tMax, ImGui::ColorConvertFloat4ToU32(tagBg), Sx(6.0f));
+        ImVec2 tagSz = fBold->CalcTextSizeA(Sx(12.0f), FLT_MAX, 0.0f, tagTxt);
+        dl->AddText(fBold, Sx(12.0f),
+                    ImVec2(tMin.x + (tagW - tagSz.x) * 0.5f, tMin.y + (tagH - tagSz.y) * 0.5f),
+                    IM_COL32(255, 255, 255, 255), tagTxt);
+        dl->AddText(fReg, Sx(14.5f),
+                    ImVec2(p.x + textXOff, p.y + (cardH - ts.y) * 0.5f),
+                    ImGui::ColorConvertFloat4ToU32(dark ? pal.ink : pal.ink),
+                    items[i].text, nullptr, wrapW);
+        ImGui::Dummy(ImVec2(listW, cardH));
+    }
+
+    ImGui::EndChild();
+
+    const float btnW = Sx(172.0f);
+    ImGui::SetCursorPosX(std::max(ImGui::GetCursorPosX(), (fullW - btnW) * 0.5f));
+    if (DrawBananaHintChip(app, "##wn_ok", "A",
+                           Tr(L, "Continuar", "Continue", "Continuar", "Продолжить", "Continuer", "Weiter"),
+                           footerH, true)) {
+        DismissWhatsNew(app);
+    }
 }
 
 void DrawWelcomeBottom(AppState& app) {
@@ -8612,12 +9356,12 @@ void DrawWelcomeBottom(AppState& app) {
         }
         ImGui::EndGroup();
 
-        ImGui::TextColored(pal.muted, "%s", Tr(L, "Os favoritos podem ser configurados individualmente.",
-                                               "Bookmarks can also be configured individually.",
-                                               "Los marcadores se pueden configurar individualmente.",
-                                               "Закладки можно настроить по отдельности.",
-                                               "Les favoris peuvent aussi être réglés individuellement.",
-                                               "Lesezeichen lassen sich auch einzeln einstellen."));
+        ImGui::TextColored(pal.muted, "%s", Tr(L, "Favoritos podem ter modo, Leitura e JS individuais.",
+                                               "Bookmarks support individual mode, Reader & JS.",
+                                               "Los marcadores tienen modo, Lectura y JS propios.",
+                                               "Для каждой закладки можно задать режим, Чтение и JS.",
+                                               "Chaque favori a ses propres options Mode, Lecture et JS.",
+                                               "Lesezeichen haben eigene Modus-, Lese- & JS-Optionen."));
     } else {
         // Step 5/5: Shortcuts ("Apagar tela", never "Modo Cinema")
         auto drawShortcutRow = [&](const char* keyBadge, const char* desc) {
@@ -8637,8 +9381,8 @@ void DrawWelcomeBottom(AppState& app) {
                         ImGui::ColorConvertFloat4ToU32(pal.ink), desc);
             ImGui::Dummy(ImVec2(fullW, rh + Sx(3.0f)));
         };
-        drawShortcutRow("L2", Tr(L, "Apagar tela inferior", "Turn off bottom screen", "Apagar pantalla inferior",
-                                 "Выкл. нижний экран", "Éteindre l'écran bas", "Unteren Bildschirm aus"));
+        drawShortcutRow("L2", Tr(L, "Apagar tela do teclado", "Turn off keyboard screen", "Apagar pantalla del teclado",
+                                 "Выкл. экран клавиатуры", "Éteindre l'écran clavier", "Tastatur-Bildschirm aus"));
         drawShortcutRow("L1 / R1", Tr(L, "Trocar de aba", "Switch tabs", "Cambiar pestañas", "Смена вкладок", "Changer d'onglet", "Tabs wechseln"));
         drawShortcutRow("L1 + R1", Tr(L, "Trocar telas (Web cima/baixo)", "Swap screens (Web top/bottom)", "Invertir pantallas (Web arriba/abajo)", "Поменять экраны (Веб верх/низ)", "Inverser les écrans (Web haut/bas)", "Bildschirme tauschen (Web oben/unten)"));
         drawShortcutRow("R2", Tr(L, "Proporção do vídeo", "Video aspect ratio", "Proporción de vídeo", "Формат видео", "Format vidéo", "Videoformat"));
@@ -8740,6 +9484,8 @@ void DrawBottomScreen(AppState& app) {
 
     if (app.showWelcome && !app.editingProfileName) {
         DrawWelcomeBottom(app);
+    } else if (app.showWhatsNew) {
+        DrawWhatsNewBottom(app);
     } else if (app.mode == DeckMode::Keyboard) {
         // Row 1: [◀] [▶] [↻] [ Compact URL Bar ] [✕] [★] [⚙] [Battery • Clock]
         const float navH = Sx(35.0f);
@@ -9088,6 +9834,7 @@ void LoadFonts(AppState& app) {
 } // namespace
 
 int main(int argc, char** argv) {
+    InstallCrashHandler();
     bool headlessTest = (argc > 1 && std::strcmp(argv[1], "--headless-test") == 0);
     if (headlessTest) {
         std::setvbuf(stdout, nullptr, _IONBF, 0);
@@ -9124,6 +9871,7 @@ int main(int argc, char** argv) {
             fs::remove_all(app.dataDir + "/webcache", ec);
         }
         app.cpuBoost.init();
+        app.cpuBoost.applyMode(app.dbgPowerMode, 0);
     }
 
     auto initWebContext = [&]() {
@@ -9479,7 +10227,50 @@ int main(int argc, char** argv) {
         }
         std::fprintf(stderr, "[test] Non-blank pixels in %dx%d frame: %d (px0=0x%08X mid=0x%08X)\n",
                      g_panelW, g_panelH, nonWhite, firstPx, midPx);
-        return (t->loadFinished && t->framesReceived > 0 && nonWhite > 1000) ? 0 : 2;
+        bool ok = (t->loadFinished && t->framesReceived > 0 && nonWhite > 1000);
+        if (ok && argc > 3 && argv[3][0]) {
+            const char* url2 = argv[3];
+            std::fprintf(stderr, "[test] Navigating in-tab to second domain: %s (1GB=%d)...\n",
+                         url2, app.isProfile1Gb() ? 1 : 0);
+            app.navigate(url2);
+            int w2 = 0;
+            for (int i = 0; i < 4000; ++i) {
+                for (int gi = 0; gi < 8 && g_main_context_iteration(nullptr, FALSE); ++gi) {}
+                if (t->needsFrameComplete) {
+                    t->needsFrameComplete = false;
+                    wpe_view_backend_exportable_fdo_dispatch_frame_complete(t->exportable);
+                }
+                if (t->loadFinished) {
+                    w2++;
+                    if (w2 > 150 && t->framesReceived >= 1) break;
+                    if (w2 > 600) break;
+                }
+                usleep(10000);
+            }
+            std::fprintf(stderr, "[test] 2nd nav result: title='%s' uri='%s' frames=%d loadFinished=%d\n",
+                         t->title.c_str(), t->url.c_str(), t->framesReceived, t->loadFinished ? 1 : 0);
+            ok = (t->loadFinished && t->framesReceived > 0);
+            if (ok) {
+                std::fprintf(stderr, "[test] Stress-testing multi-tab open, switch, and closeTab...\n");
+                app.newTab("https://example.com");
+                app.newTab("https://lite.duckduckgo.com/");
+                for (int i = 0; i < 120; ++i) {
+                    for (int gi = 0; gi < 8 && g_main_context_iteration(nullptr, FALSE); ++gi) {}
+                    usleep(5000);
+                }
+                app.switchTabTo(0);
+                app.closeTab(2);
+                app.closeTab(1);
+                for (int i = 0; i < 60; ++i) {
+                    for (int gi = 0; gi < 8 && g_main_context_iteration(nullptr, FALSE); ++gi) {}
+                    usleep(5000);
+                }
+                app.flushPendingDiskWrites();
+                std::fprintf(stderr, "[test] Multi-tab closeTab stress test PASSED (remaining tabs=%zu)!\n", app.tabs.size());
+            }
+        }
+        app.flushPendingDiskWrites();
+        return ok ? 0 : 2;
     }
 
     // Prevent SDL2 from synthesizing stretched 1280x480 mouse/touch events from raw touchscreens (we poll calibrated dual-panel evdev directly!)
@@ -9605,21 +10396,48 @@ int main(int argc, char** argv) {
                  glVendor ? glVendor : "?", glRenderer ? glRenderer : "?", g_hasBgraExt ? 1 : 0);
 
     EGLDisplay eglDpy = eglGetCurrentDisplay();
+    g_eglDpy = eglDpy;
     const char* eglExts = (eglDpy != EGL_NO_DISPLAY) ? eglQueryString(eglDpy, EGL_EXTENSIONS) : nullptr;
-    std::fprintf(stderr, "[egl] WL_bind=%d | dmabuf_import=%d\n",
-                 (eglExts && std::strstr(eglExts, "EGL_WL_bind_wayland_display")) ? 1 : 0,
-                 (eglExts && std::strstr(eglExts, "EGL_EXT_image_dma_buf_import")) ? 1 : 0);
+    const bool hasWlBind = (eglExts && std::strstr(eglExts, "EGL_WL_bind_wayland_display") != nullptr);
+    const bool hasDmabufImport = (eglExts && std::strstr(eglExts, "EGL_EXT_image_dma_buf_import") != nullptr);
+    g_hasDmabufModifiers = (eglExts && std::strstr(eglExts, "EGL_EXT_image_dma_buf_import_modifiers") != nullptr);
+    std::fprintf(stderr, "[egl] WL_bind=%d | dmabuf_import=%d | modifiers=%d\n",
+                 hasWlBind ? 1 : 0, hasDmabufImport ? 1 : 0, g_hasDmabufModifiers ? 1 : 0);
 
     g_glEGLImageTargetTexture2DOES = reinterpret_cast<PFNGLEGLIMAGETARGETTEXTURE2DOESPROC>(
         eglGetProcAddress("glEGLImageTargetTexture2DOES")
     );
+    g_eglCreateImageKHR = reinterpret_cast<PFNEGLCREATEIMAGEKHRPROC>(eglGetProcAddress("eglCreateImageKHR"));
+    g_eglDestroyImageKHR = reinterpret_cast<PFNEGLDESTROYIMAGEKHRPROC>(eglGetProcAddress("eglDestroyImageKHR"));
+
     const char* forceSw = std::getenv("BANANA_FORCE_SW");
-    if ((!forceSw || forceSw[0] != '1') &&
+    bool dmabufPoolReady = false;
+    if ((!forceSw || forceSw[0] != '1') && !hasWlBind && hasDmabufImport &&
+        eglDpy != EGL_NO_DISPLAY && g_glEGLImageTargetTexture2DOES && g_eglCreateImageKHR && g_eglDestroyImageKHR) {
+        g_drmRenderFd = ::open("/dev/dri/renderD128", O_RDWR | O_CLOEXEC);
+        if (g_drmRenderFd >= 0) {
+            g_gbmDev = gbm_create_device(g_drmRenderFd);
+            if (g_gbmDev && wpe_fdo_initialize_dmabuf()) {
+                dmabufPoolReady = true;
+            } else {
+                if (g_gbmDev) { gbm_device_destroy(g_gbmDev); g_gbmDev = nullptr; }
+                ::close(g_drmRenderFd); g_drmRenderFd = -1;
+            }
+        }
+    }
+    if (dmabufPoolReady) {
+        app.useDmabufPool = true;
+        app.useEgl = true;
+        setenv("BANANA_USE_HW_GPU", "1", 1);
+        unsetenv("WEBKIT_SKIA_GPU_PAINTING_THREADS");
+        std::fprintf(stderr, "[wpe] Hardware DMA-BUF Pool zero-copy mode ENABLED (no WL_bind needed)!\n");
+    } else if ((!forceSw || forceSw[0] != '1') &&
         eglDpy != EGL_NO_DISPLAY &&
         g_glEGLImageTargetTexture2DOES != nullptr &&
         wpe_fdo_initialize_for_egl_display(eglDpy)) {
         app.useEgl = true;
         setenv("BANANA_USE_HW_GPU", "1", 1);
+        unsetenv("WEBKIT_SKIA_GPU_PAINTING_THREADS");
         std::fprintf(stderr, "[wpe] Hardware EGL/DMA-BUF zero-copy mode ENABLED!\n");
     } else {
         app.useEgl = false;
@@ -9735,19 +10553,23 @@ int main(int argc, char** argv) {
             }
         }
 
-        // Update live performance monitor (CPU, GPU, RAM, SD) + memory-cache-only trim (preserving persistent DISK_CACHE!)
+        // Update live performance monitor ONLY when visible (avoids locking WPEWebProcess mmap_lock via smaps_rollup!)
         const bool enforceLowRam = app.isProfile1Gb();
-        const bool wantPerfPoll = true;
-        const uint32_t perfIntervalMs = (app.showPerfMonitor && !app.cinemaMode) ? 1000u : 3000u;
-        if (wantPerfPoll && (now - app.lastPerfPollMs >= perfIntervalMs)) {
+        const bool wantPerfPoll = app.showPerfMonitor && !app.cinemaMode;
+        if (wantPerfPoll && (now - app.lastPerfPollMs >= 1000u)) {
             app.lastPerfPollMs = now;
             app.perf.poll(now, enforceLowRam);
-            if (app.showPerfMonitor && !app.cinemaMode && app.mode == DeckMode::Keyboard) app.markBottomDirty(1);
+            if (app.mode == DeckMode::Keyboard) app.markBottomDirty(1);
+        }
 
+        // Lightweight O(1) /proc/meminfo RAM pressure check + debounced SD card session/history flush
+        static uint32_t s_lastMemCheckMs = 0;
+        if (now - s_lastMemCheckMs >= 3500u) {
+            s_lastMemCheckMs = now;
+            const size_t availMb = GetMemAvailableMb();
             if (enforceLowRam) {
                 static uint32_t lastTrimMs = 0;
                 static uint32_t lastWarnMs = 0;
-                const size_t availMb = GetMemAvailableMb();
                 if (availMb < 180 && app.dataManager && (now - lastTrimMs >= 15000)) {
                     lastTrimMs = now;
                     malloc_trim(0);
@@ -9756,29 +10578,21 @@ int main(int argc, char** argv) {
                         static_cast<WebKitWebsiteDataTypes>(WEBKIT_WEBSITE_DATA_MEMORY_CACHE),
                         0, nullptr, nullptr, nullptr
                     );
-                    std::fprintf(stderr, "[mem] 1GB pressure trim (MemAvailable=%zuMB, browserRSS=%dMB)\n",
-                                 availMb, app.perf.browserRamMb);
+                    std::fprintf(stderr, "[mem] 1GB pressure trim (MemAvailable=%zuMB)\n", availMb);
                     std::fflush(stderr);
                 }
                 if (availMb < 110 && (now - lastWarnMs >= 30000)) {
                     lastWarnMs = now;
-                    char msg[128];
-                    std::snprintf(
-                        msg, sizeof(msg),
-                        Tr(app.lang,
-                           "RAM alta (%d MB) — site pesado para 1 GB",
-                           "High RAM (%d MB) — heavy site for 1 GB",
-                           "RAM alta (%d MB) — sitio pesado para 1 GB",
-                           "Много ОЗУ (%d МБ) — тяжёлый сайт для 1 ГБ",
-                           "RAM élevée (%d Mo) — site lourd pour 1 Go",
-                           "Hoher RAM (%d MB) — schwere Seite für 1 GB"),
-                        app.perf.browserRamMb
-                    );
-                    app.showTopToast(msg, 2800);
+                    app.showTopToast(Tr(app.lang,
+                                        "RAM baixa — site muito pesado para 1 GB",
+                                        "Low RAM — very heavy site for 1 GB",
+                                        "Poca RAM — sitio muy pesado para 1 GB",
+                                        "Мало ОЗУ — тяжёлый сайт для 1 ГБ",
+                                        "RAM faible — site très lourd pour 1 Go",
+                                        "Wenig RAM — sehr schwere Seite für 1 GB"), 2800);
                 }
             } else {
                 static uint32_t lastTrim3GbMs = 0;
-                const size_t availMb = GetMemAvailableMb();
                 if (availMb < 700 && app.dataManager && (now - lastTrim3GbMs >= 15000)) {
                     lastTrim3GbMs = now;
                     malloc_trim(0);
@@ -9787,10 +10601,16 @@ int main(int argc, char** argv) {
                         static_cast<WebKitWebsiteDataTypes>(WEBKIT_WEBSITE_DATA_MEMORY_CACHE),
                         0, nullptr, nullptr, nullptr
                     );
-                    std::fprintf(stderr, "[mem] 3GB pressure trim (MemAvailable=%zuMB, browserRSS=%dMB)\n",
-                                 availMb, app.perf.browserRamMb);
+                    std::fprintf(stderr, "[mem] 3GB pressure trim (MemAvailable=%zuMB)\n", availMb);
                     std::fflush(stderr);
                 }
+            }
+        }
+        if ((app.sessionDirty || app.historyDirty) && (now - app.lastDiskFlushMs >= 4000u)) {
+            WebTab* ct = app.currentTab();
+            if (!ct->loading && std::abs(app.scrollVelY) < 0.5f && !app.topTouchActive) {
+                app.lastDiskFlushMs = now;
+                app.flushPendingDiskWrites();
             }
         }
 
@@ -9845,14 +10665,28 @@ int main(int argc, char** argv) {
             }
         }
 
-        // Smartphone kinetic momentum scrolling on top screen (locked to the pane where the swipe started!)
-        if (!app.topTouchActive && (std::abs(app.scrollVelX) > 0.6f || std::abs(app.scrollVelY) > 0.6f)) {
-            app.dispatchSmoothScroll(app.scrollVelX, app.scrollVelY, app.pendingScrollX, app.pendingScrollY);
-            app.scrollVelX *= 0.91f;
-            app.scrollVelY *= 0.91f;
-            if (std::abs(app.scrollVelX) <= 0.6f) app.scrollVelX = 0.0f;
-            if (std::abs(app.scrollVelY) <= 0.6f) app.scrollVelY = 0.0f;
-            app.lastActivityMs = now;
+        // Time-paced 60Hz smartphone kinetic momentum scrolling on top screen
+        {
+            static uint32_t s_lastFlingMs = 0;
+            if (!app.topTouchActive && (std::abs(app.scrollVelX) > 0.6f || std::abs(app.scrollVelY) > 0.6f)) {
+                if (s_lastFlingMs == 0 || (now - s_lastFlingMs >= 14u)) {
+                    float dtFling = (s_lastFlingMs > 0 && now > s_lastFlingMs)
+                                        ? std::clamp((now - s_lastFlingMs) / 16.667f, 0.5f, 2.5f)
+                                        : 1.0f;
+                    s_lastFlingMs = now;
+                    app.cpuBoost.touchBoost(now, 900);
+                    app.dispatchSmoothScroll(app.scrollVelX * dtFling, app.scrollVelY * dtFling,
+                                             app.pendingScrollX, app.pendingScrollY);
+                    float decay = std::pow(0.915f, dtFling);
+                    app.scrollVelX *= decay;
+                    app.scrollVelY *= decay;
+                    if (std::abs(app.scrollVelX) <= 0.6f) app.scrollVelX = 0.0f;
+                    if (std::abs(app.scrollVelY) <= 0.6f) app.scrollVelY = 0.0f;
+                    app.lastActivityMs = now;
+                }
+            } else {
+                s_lastFlingMs = 0;
+            }
         }
 
         // Left Analog Stick -> Top-screen virtual cursor (essential for RG DS+ non-touch top screen!)
@@ -10074,6 +10908,9 @@ int main(int argc, char** argv) {
             if ((btn == SDL_CONTROLLER_BUTTON_LEFTSHOULDER || btn == SDL_CONTROLLER_BUTTON_RIGHTSHOULDER) && app.l1Held && app.r1Held) {
                 app.swapScreens = !app.swapScreens;
                 g_swapScreens = app.swapScreens;
+                if (app.cinemaMode) {
+                    SetUiBacklightPower(false, app.swapScreens);
+                }
                 app.markTopDirty(3);
                 app.markBottomDirty(4);
                 app.showTopToast(
@@ -10089,6 +10926,19 @@ int main(int argc, char** argv) {
             }
             app.markBottomDirty(3);
             app.cpuBoost.touchBoost(now);
+
+            if (app.showWhatsNew && !app.cinemaMode && !inWelcome) {
+                if (btn == SDL_CONTROLLER_BUTTON_BACK) {
+                    app.running = false;
+                } else if (btn == SDL_CONTROLLER_BUTTON_A || btn == SDL_CONTROLLER_BUTTON_B || btn == SDL_CONTROLLER_BUTTON_START) {
+                    DismissWhatsNew(app);
+                } else if (btn == SDL_CONTROLLER_BUTTON_DPAD_UP) {
+                    app.whatsNewScrollDelta -= Sx(56.0f);
+                } else if (btn == SDL_CONTROLLER_BUTTON_DPAD_DOWN) {
+                    app.whatsNewScrollDelta += Sx(56.0f);
+                }
+                return;
+            }
 
             if (inWelcome) {
                 if (btn == SDL_CONTROLLER_BUTTON_BACK) {
@@ -10242,8 +11092,15 @@ int main(int argc, char** argv) {
                         app.typeToPage = true;
                     } else if (app.isFullscreen) {
                         app.exitFullscreenNow();
-                    } else if (app.currentTab()->webView && webkit_web_view_can_go_back(app.currentTab()->webView)) {
-                        webkit_web_view_go_back(app.currentTab()->webView);
+                    } else if (app.currentTab()->webView) {
+                        // Close SPA media overlays (e.g. Telegram Web .media-viewer-whole) via Escape/close before navigating back!
+                        WebKitWebView* wv = app.currentTab()->webView;
+                        if (app.currentTab()->url.find("telegram.org") != std::string::npos) {
+                            app.dispatchKeySym(0xff1b, 0x1b);
+                            app.runPageJs("(()=>{var m=document.querySelector('.media-viewer-whole, .popup.active');if(m){var b=m.querySelector('.btn-icon.tgico-close, .media-viewer-close');if(b)b.click();else if(history.length>1)history.back();}else if(history.length>1)history.back();})();");
+                        } else if (webkit_web_view_can_go_back(wv)) {
+                            webkit_web_view_go_back(wv);
+                        }
                     }
                     break;
                 case SDL_CONTROLLER_BUTTON_DPAD_LEFT:
@@ -10421,7 +11278,7 @@ int main(int argc, char** argv) {
         static int prevCursorPx = -1;
         static int prevCursorPy = -1;
 
-        bool topShowingDualUi = app.showWelcome || (!app.cinemaMode && app.mode == DeckMode::Settings);
+        bool topShowingDualUi = app.showWelcome || app.showWhatsNew || (!app.cinemaMode && app.mode == DeckMode::Settings);
         int curPx = static_cast<int>(app.cursorX);
         int curPy = static_cast<int>(app.cursorY);
         if (curTab->id != prevActiveTabId ||
@@ -10464,15 +11321,18 @@ int main(int argc, char** argv) {
         bool topNeedsRedraw = hasNewWebFrame || (app.topDirtyFrames > 0) || app.themeDirty ||
                               toastActive || volActive || startPageAnimDue || welcomeAnimDue ||
                               (topShowingDualUi && bottomNeedsRedraw) ||
-                              (curTab->showStartPage && (hasPendingUploads || app.bottomDirtyFrames > 0)) ||
-                              app.topTouchActive || app.tpActive || app.tpScrollActive ||
-                              (std::abs(app.scrollVelX) > 0.6f || std::abs(app.scrollVelY) > 0.6f);
+                              (curTab->showStartPage && (hasPendingUploads || app.bottomDirtyFrames > 0));
 
         if (!topNeedsRedraw && !bottomNeedsRedraw) {
             for (WebTab* t : app.tabs) {
-                if (t->needsFrameComplete && t->exportable) {
-                    t->needsFrameComplete = false;
-                    wpe_view_backend_exportable_fdo_dispatch_frame_complete(t->exportable);
+                if (t->needsFrameComplete) {
+                    if (t->dmabufPool) {
+                        t->needsFrameComplete = false;
+                        wpe_view_backend_dmabuf_pool_fdo_dispatch_frame_complete(t->dmabufPool);
+                    } else if (t->exportable) {
+                        t->needsFrameComplete = false;
+                        wpe_view_backend_exportable_fdo_dispatch_frame_complete(t->exportable);
+                    }
                 }
             }
             SDL_Delay(3);
@@ -10483,7 +11343,18 @@ int main(int argc, char** argv) {
         float dtSecRender = (prevRenderMs > 0 && now > prevRenderMs)
                                 ? std::clamp((now - prevRenderMs) / 1000.0f, 0.001f, 0.1f)
                                 : (1.0f / 60.0f);
-        if (hasNewWebFrame) app.cpuBoost.touchBoost(now);
+        if (hasNewWebFrame) {
+            // Keep CPU/GPU boosted during active video streams (> ~8 fps) or scrolling, without locking clocks on static pages!
+            static uint32_t s_frameWinStartMs = 0;
+            static int s_frameWinCnt = 0;
+            if (now - s_frameWinStartMs >= 500u) {
+                s_frameWinStartMs = now;
+                s_frameWinCnt = 0;
+            }
+            if (++s_frameWinCnt >= 4) {
+                app.cpuBoost.touchBoost(now, 1400);
+            }
+        }
 
         if (hasPendingUploads) {
             SDL_GL_MakeCurrent(window, gl_context);
@@ -10508,13 +11379,31 @@ int main(int argc, char** argv) {
 
         auto releaseRetiredAndCompleteWpe = [&]() {
             for (WebTab* t : app.tabs) {
+                struct wpe_dmabuf_pool_entry* retiredEntry = nullptr;
+                struct wpe_view_backend_dmabuf_pool_fdo* pool = nullptr;
+                {
+                    std::lock_guard<std::mutex> lk(g_dmabufMtx);
+                    if (t->retiredDmabufEntry && t->dmabufPool) {
+                        retiredEntry = t->retiredDmabufEntry;
+                        pool = t->dmabufPool;
+                        t->retiredDmabufEntry = nullptr;
+                    }
+                }
+                if (retiredEntry && pool) {
+                    wpe_view_backend_dmabuf_pool_fdo_dispatch_release_entry(pool, retiredEntry);
+                }
                 if (t->retiredEglImg && t->exportable) {
                     wpe_view_backend_exportable_fdo_egl_dispatch_release_exported_image(t->exportable, t->retiredEglImg);
                     t->retiredEglImg = nullptr;
                 }
-                if (t->needsFrameComplete && t->exportable) {
-                    t->needsFrameComplete = false;
-                    wpe_view_backend_exportable_fdo_dispatch_frame_complete(t->exportable);
+                if (t->needsFrameComplete) {
+                    if (t->dmabufPool) {
+                        t->needsFrameComplete = false;
+                        wpe_view_backend_dmabuf_pool_fdo_dispatch_frame_complete(t->dmabufPool);
+                    } else if (t->exportable) {
+                        t->needsFrameComplete = false;
+                        wpe_view_backend_exportable_fdo_dispatch_frame_complete(t->exportable);
+                    }
                 }
             }
         };
@@ -10606,8 +11495,8 @@ int main(int argc, char** argv) {
 
     app.volMon.close();
     app.cpuBoost.restore();
-    if (app.cinemaMode) SetBottomBacklightPower(true);
-    app.saveSession();
+    RestoreAllBacklights();
+    app.flushPendingDiskWrites();
 
     for (auto& td : touchDevs) {
         if (td.fd >= 0) ::close(td.fd);
@@ -10624,19 +11513,11 @@ int main(int argc, char** argv) {
     SDL_GL_MakeCurrent(window, gl_context);
 
     for (WebTab* t : app.tabs) {
-        if (t->pendingEglImg) {
-            wpe_view_backend_exportable_fdo_egl_dispatch_release_exported_image(t->exportable, t->pendingEglImg);
-            t->pendingEglImg = nullptr;
+        app.teardownTabView(t);
+        {
+            std::lock_guard<std::mutex> lk(g_dmabufMtx);
+            g_liveTabs.erase(t);
         }
-        if (t->retiredEglImg) {
-            wpe_view_backend_exportable_fdo_egl_dispatch_release_exported_image(t->exportable, t->retiredEglImg);
-            t->retiredEglImg = nullptr;
-        }
-        if (t->currentEglImg) {
-            wpe_view_backend_exportable_fdo_egl_dispatch_release_exported_image(t->exportable, t->currentEglImg);
-            t->currentEglImg = nullptr;
-        }
-        if (t->webView) g_object_unref(t->webView);
         if (t->texId) glDeleteTextures(1, &t->texId);
         delete t;
     }
