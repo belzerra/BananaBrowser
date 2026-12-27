@@ -2903,6 +2903,7 @@ struct WebTab {
     int crashCount = 0;
     uint32_t lastCrashMs = 0;
     bool intentionalRecycle = false;
+    bool blockOldProcessCommits = false;
     BookmarkUaMode uaOverride = BookmarkUaMode::Default;
     bool hasSiteColor = false;
     ImVec4 siteColor = ImVec4(0.0f, 0.0f, 0.0f, 1.0f);
@@ -3081,7 +3082,7 @@ static void OnDmabufCommitEntry(void* data, struct wpe_dmabuf_pool_entry* entry)
     {
         std::lock_guard<std::mutex> lk(g_dmabufMtx);
         auto* tab = static_cast<WebTab*>(data);
-        if (!tab || !g_liveTabs.count(tab) || !tab->dmabufPool) return;
+        if (!tab || !g_liveTabs.count(tab) || !tab->dmabufPool || tab->blockOldProcessCommits) return;
         if (tab->pendingDmabufEntry) {
             toRelease = tab->pendingDmabufEntry;
             pool = tab->dmabufPool;
@@ -3618,6 +3619,55 @@ static std::string RewriteUrlForMode(const std::string& url, bool wantMobile) {
                     wpe_view_activity_state_visible | wpe_view_activity_state_focused
                 );
             }
+        }
+    }
+
+    void detachTabFramesBeforeProcessReset(WebTab* t, bool processStillAlive) {
+        if (!t) return;
+        if (hasGl && t->texId && useEgl) {
+            GLenum fmt = g_hasBgraExt ? GL_BGRA_EXT : GL_RGBA;
+            uint32_t zeroPx = 0xFF000000u;
+            glBindTexture(GL_TEXTURE_2D, t->texId);
+            glTexImage2D(GL_TEXTURE_2D, 0, fmt, 1, 1, 0, fmt, GL_UNSIGNED_BYTE, &zeroPx);
+            glBindTexture(GL_TEXTURE_2D, 0);
+        }
+        struct wpe_dmabuf_pool_entry* p1 = nullptr;
+        struct wpe_dmabuf_pool_entry* p2 = nullptr;
+        struct wpe_dmabuf_pool_entry* p3 = nullptr;
+        struct wpe_view_backend_dmabuf_pool_fdo* pool = nullptr;
+        {
+            std::lock_guard<std::mutex> lk(g_dmabufMtx);
+            pool = t->dmabufPool;
+            t->blockOldProcessCommits = true;
+            p1 = t->pendingDmabufEntry; t->pendingDmabufEntry = nullptr;
+            p2 = t->retiredDmabufEntry; t->retiredDmabufEntry = nullptr;
+            p3 = t->currentDmabufEntry; t->currentDmabufEntry = nullptr;
+            t->eglImgDirty = false;
+            t->hasValidFrame = false;
+            t->needsFrameComplete = false;
+        }
+        if (processStillAlive && pool) {
+            if (p1) wpe_view_backend_dmabuf_pool_fdo_dispatch_release_entry(pool, p1);
+            if (p2) wpe_view_backend_dmabuf_pool_fdo_dispatch_release_entry(pool, p2);
+            if (p3) wpe_view_backend_dmabuf_pool_fdo_dispatch_release_entry(pool, p3);
+        }
+        if (t->pendingEglImg) {
+            if (processStillAlive && t->exportable) {
+                wpe_view_backend_exportable_fdo_egl_dispatch_release_exported_image(t->exportable, t->pendingEglImg);
+            }
+            t->pendingEglImg = nullptr;
+        }
+        if (t->retiredEglImg) {
+            if (processStillAlive && t->exportable) {
+                wpe_view_backend_exportable_fdo_egl_dispatch_release_exported_image(t->exportable, t->retiredEglImg);
+            }
+            t->retiredEglImg = nullptr;
+        }
+        if (t->currentEglImg) {
+            if (processStillAlive && t->exportable) {
+                wpe_view_backend_exportable_fdo_egl_dispatch_release_exported_image(t->exportable, t->currentEglImg);
+            }
+            t->currentEglImg = nullptr;
         }
     }
 
@@ -4763,6 +4813,9 @@ try {
                          domainChanged ? 1 : 0, url.c_str());
             t->intentionalRecycle = true;
             webkit_web_view_stop_loading(t->webView);
+            // Release all DMA-BUF/EGL frame entries BEFORE killing the old WPEWebProcess,
+            // otherwise their wl_resource pointers become dangling and SIGSEGV on the next frame release!
+            detachTabFramesBeforeProcessReset(t, true);
             webkit_web_view_terminate_web_process(t->webView);
             malloc_trim(0);
             LogMemoryTelemetry("RecycleWebProcess", t->url);
@@ -5574,6 +5627,8 @@ static void OnWebProcessTerminated(WebKitWebView* view, WebKitWebProcessTerminat
     auto* app = static_cast<AppState*>(userData);
     WebTab* t = app ? FindTabByView(app, view) : nullptr;
     if (t && t->is_hibernated) return;
+    // The old WPEWebProcess is already dead, so clear any held DMA-BUF/EGL frame pointers without posting Wayland events to dead wl_resources!
+    if (app && t) app->detachTabFramesBeforeProcessReset(t, false);
     if (t && t->intentionalRecycle) {
         t->intentionalRecycle = false;
         return;
@@ -5614,6 +5669,10 @@ static void OnLoadChanged(WebKitWebView* view, WebKitLoadEvent event, gpointer u
     auto* app = static_cast<AppState*>(userData);
     WebTab* t = FindTabByView(app, view);
     if (!t || t->is_hibernated) return;
+    if (event == WEBKIT_LOAD_STARTED || event == WEBKIT_LOAD_COMMITTED || event == WEBKIT_LOAD_FINISHED) {
+        std::lock_guard<std::mutex> lk(g_dmabufMtx);
+        t->blockOldProcessCommits = false;
+    }
     t->loading = (event != WEBKIT_LOAD_FINISHED);
     if (event == WEBKIT_LOAD_COMMITTED || event == WEBKIT_LOAD_FINISHED) {
         t->intentionalRecycle = false;
