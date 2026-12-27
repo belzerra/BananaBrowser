@@ -20,7 +20,6 @@ Native dual-screen web browser built for **BananaOS** on the **Anbernic RG DS** 
 | Button | Action |
 | :--- | :--- |
 | **Left Stick** | Move virtual cursor (top screen) |
-| **Right Stick** | Smooth scroll page |
 | **A / L3** | Click at cursor / Confirm |
 | **B** | Exit Fullscreen / Go Back |
 | **X** | Toggle Fullscreen (or `Shift` while typing URL) |

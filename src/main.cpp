@@ -2540,7 +2540,7 @@ static EvdevGamepad OpenEvdevGamepad() {
         gp.fd = fd;
         gp.path = path;
         gp.name = nameBuf;
-        for (int a : {ABS_X, ABS_Y, ABS_RX, ABS_RY, ABS_Z, ABS_RZ}) {
+        for (int a : {ABS_X, ABS_Y, ABS_Z, ABS_RZ}) {
             struct input_absinfo ai{};
             if (::ioctl(fd, EVIOCGABS(a), &ai) == 0 && ai.maximum > ai.minimum) {
                 gp.absMin[a] = ai.minimum;
@@ -10794,40 +10794,7 @@ int main(int argc, char** argv) {
                 DispatchTopCursorMove(app, app.cursorX + vx * dtSec, app.cursorY + vy * dtSec);
             }
 
-            // Right Analog Stick -> Smooth page scrolling (two-handed RG DS+ navigation!)
-            int rx = 0, ry = 0;
-            if (evdevPad.fd >= 0) {
-                rx = evdevPad.rx;
-                ry = evdevPad.ry;
-            } else {
-                for (SDL_GameController* pad : pads) {
-                    int gx = SDL_GameControllerGetAxis(pad, SDL_CONTROLLER_AXIS_RIGHTX);
-                    int gy = SDL_GameControllerGetAxis(pad, SDL_CONTROLLER_AXIS_RIGHTY);
-                    if (std::abs(gx) > std::abs(rx)) rx = gx;
-                    if (std::abs(gy) > std::abs(ry)) ry = gy;
-                }
-                if (pads.empty()) {
-                    for (SDL_Joystick* joy : rawJoys) {
-                        if (SDL_JoystickNumAxes(joy) >= 4) {
-                            int gx = SDL_JoystickGetAxis(joy, 2);
-                            int gy = SDL_JoystickGetAxis(joy, 3);
-                            if (std::abs(gx) > std::abs(rx)) rx = gx;
-                            if (std::abs(gy) > std::abs(ry)) ry = gy;
-                        }
-                    }
-                }
-            }
-            float rmag = std::hypot(static_cast<float>(rx), static_cast<float>(ry));
-            if (rmag > kDead && !app.cinemaMode && !app.showWelcome && !app.showWhatsNew &&
-                app.mode == DeckMode::Keyboard && !onStartPage) {
-                float rnorm = std::clamp((rmag - kDead) / (32767.0f - kDead), 0.0f, 1.0f);
-                float rcurved = rnorm * (0.30f + 0.70f * rnorm);
-                double scrollSpeed = 950.0; // px/sec at full deflection
-                double sx = -(static_cast<double>(rx) / rmag) * rcurved * scrollSpeed * dtSec;
-                double sy = -(static_cast<double>(ry) / rmag) * rcurved * scrollSpeed * dtSec;
-                app.dispatchSmoothScroll(sx, sy, static_cast<int>(app.cursorX), static_cast<int>(app.cursorY));
-                app.lastActivityMs = now;
-            }
+            // Right analog stick scrolling removed (RG DS+ has no right stick; phantom ABS_RX/RY axes could trigger unintended scroll)
         }
 
         // Check L2 (Cinema Mode) and R2 (Video Aspect Ratio cycle) analog triggers (only when evdevPad is not active!)
@@ -11175,8 +11142,6 @@ int main(int argc, char** argv) {
                 } else if (ev.type == EV_ABS) {
                     if (ev.code == ABS_X) evdevPad.lx = NormalizeEvdevAxis(ev.value, evdevPad.absMin[ABS_X], evdevPad.absMax[ABS_X]);
                     else if (ev.code == ABS_Y) evdevPad.ly = NormalizeEvdevAxis(ev.value, evdevPad.absMin[ABS_Y], evdevPad.absMax[ABS_Y]);
-                    else if (ev.code == ABS_RX) evdevPad.rx = NormalizeEvdevAxis(ev.value, evdevPad.absMin[ABS_RX], evdevPad.absMax[ABS_RX]);
-                    else if (ev.code == ABS_RY) evdevPad.ry = NormalizeEvdevAxis(ev.value, evdevPad.absMin[ABS_RY], evdevPad.absMax[ABS_RY]);
                     else if (ev.code == ABS_HAT0X) {
                         if (ev.value < 0 && evdevPad.hatX >= 0) handlePadBtn(SDL_CONTROLLER_BUTTON_DPAD_LEFT, true);
                         else if (ev.value > 0 && evdevPad.hatX <= 0) handlePadBtn(SDL_CONTROLLER_BUTTON_DPAD_RIGHT, true);
