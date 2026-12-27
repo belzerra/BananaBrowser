@@ -5002,13 +5002,18 @@ try {
     }
 
     void dispatchSmoothScroll(double dx, double dy, int ix = -1, int iy = -1) {
-        if (tabs.empty()) return;
+        if (tabs.empty() || showWelcome || showWhatsNew || cinemaMode) return;
+        if (!std::isfinite(dx) || !std::isfinite(dy)) return;
+        if (std::abs(dx) < 0.01 && std::abs(dy) < 0.01) return;
         WebTab* t = currentTab();
-        if (!t->wpeBackend) return;
+        if (!t || t->is_hibernated || t->intentionalRecycle || !t->webView || !t->wpeBackend || t->showStartPage) return;
+        if (!t->hasValidFrame || t->framesReceived <= 0) return;
         if (ix < 0) ix = g_webW / 2;
-        else ix = PanelToWebX(static_cast<float>(ix));
+        else ix = std::clamp(PanelToWebX(static_cast<float>(ix)), 0, g_webW - 1);
         if (iy < 0) iy = g_webH / 2;
-        else iy = PanelToWebY(static_cast<float>(iy));
+        else iy = std::clamp(PanelToWebY(static_cast<float>(iy)), 0, g_webH - 1);
+        dx = std::clamp(dx, -2000.0, 2000.0);
+        dy = std::clamp(dy, -2000.0, 2000.0);
         struct wpe_input_axis_2d_event scroll{};
         scroll.base.type = static_cast<enum wpe_input_axis_event_type>(
             wpe_input_axis_event_type_motion_smooth | wpe_input_axis_event_type_mask_2d
@@ -5256,7 +5261,9 @@ static void DispatchTopCursorMove(AppState& app, float newX, float newY) {
     if (now - s_lastWebMotionMs < 28u) return; // 60Hz visual cursor, ~35Hz DOM hover coalescing
     s_lastWebMotionMs = now;
     WebTab* t = app.currentTab();
-    if (!t->showStartPage && t->wpeBackend) {
+    if (!app.showWelcome && !app.showWhatsNew && !app.cinemaMode &&
+        !t->is_hibernated && !t->intentionalRecycle && !t->showStartPage &&
+        t->hasValidFrame && t->framesReceived > 0 && t->wpeBackend) {
         struct wpe_input_pointer_event ev{};
         ev.type = wpe_input_pointer_event_type_motion;
         ev.time = now;
@@ -5318,7 +5325,8 @@ static void DispatchTopCursorClick(AppState& app, bool down, uint32_t button = 1
         return;
     }
 
-    if (!t->wpeBackend) return;
+    if (app.showWelcome || app.showWhatsNew || app.cinemaMode) return;
+    if (!t || t->is_hibernated || t->intentionalRecycle || !t->wpeBackend || !t->hasValidFrame || t->framesReceived <= 0) return;
     if (down && !app.typeToPage) {
         app.typeToPage = true;
         app.markBottomDirty(2);
@@ -10810,7 +10818,8 @@ int main(int argc, char** argv) {
                 }
             }
             float rmag = std::hypot(static_cast<float>(rx), static_cast<float>(ry));
-            if (rmag > kDead && !app.cinemaMode && app.mode == DeckMode::Keyboard) {
+            if (rmag > kDead && !app.cinemaMode && !app.showWelcome && !app.showWhatsNew &&
+                app.mode == DeckMode::Keyboard && !onStartPage) {
                 float rnorm = std::clamp((rmag - kDead) / (32767.0f - kDead), 0.0f, 1.0f);
                 float rcurved = rnorm * (0.30f + 0.70f * rnorm);
                 double scrollSpeed = 950.0; // px/sec at full deflection
