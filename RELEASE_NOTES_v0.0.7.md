@@ -13,7 +13,7 @@ A major performance, stability, and quality-of-life overhaul for both the **RG D
 - **What's New Screen**: automatically displays a clean summary of new features, improvements, and fixes once after each update (also available anytime in *Settings → About*).
 
 ### 🐛 Fixes & Improvements
-- **Fixed RG DS+ (1 GB) cross-domain crash (`SIGABRT` / Issue #1)**: replaced mid-frame WebView teardown on domain switch with safe in-place `WPEWebProcess` recycling.
+- **RG DS+ (1 GB) cross-domain stability improvement (Issue #1)**: replaced mid-frame WebView teardown on domain switch with safe in-place `WPEWebProcess` recycling (pending verification on RG DS+ hardware).
 - **Fixed crash when closing tabs** in DMA-BUF zero-copy mode.
 - **Fixed Telegram Web scroll lock** after opening videos and improved `B` button handling for media overlays.
 - **Fixed `L2` screen-off with swapped screens (`L1 + R1`)**: `L2` now always turns off the screen showing the keyboard/UI rather than the web page.
