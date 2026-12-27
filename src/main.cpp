@@ -5027,9 +5027,10 @@ try {
     }
 
     void dispatchKeySym(uint32_t keySym, uint32_t hwCode = 0) {
-        if (tabs.empty()) return;
+        if (tabs.empty() || showWelcome || showWhatsNew || cinemaMode) return;
         WebTab* t = currentTab();
-        if (!t->wpeBackend) return;
+        if (!t || t->is_hibernated || t->intentionalRecycle || !t->webView || !t->wpeBackend || t->showStartPage) return;
+        if (!t->hasValidFrame || t->framesReceived <= 0) return;
         uint32_t ms = SDL_GetTicks();
         struct wpe_input_keyboard_event down = { ms, keySym, hwCode, true, 0 };
         struct wpe_input_keyboard_event up   = { ms + 10, keySym, hwCode, false, 0 };
@@ -10190,6 +10191,21 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "[test] Running headless WPE WebKit %s self-test on %s...\n", kAppVersion, testUrl);
         app.hasGl = false;
         WebTab* t = app.newTab(testUrl);
+        // Stress-test all WPE input dispatches BEFORE first frame, with overlays open, and with NaN/extreme deltas
+        std::fprintf(stderr, "[test] Running pre-frame & overlay input safety check...\n");
+        auto fireAllInputs = [&]() {
+            app.dispatchSmoothScroll(0.0, -120.0, 100, 100);
+            app.dispatchSmoothScroll(std::numeric_limits<double>::quiet_NaN(), 50.0, -50, 9999);
+            DispatchTopCursorMove(app, 320.0f, 240.0f);
+            DispatchTopCursorClick(app, true, 1);
+            DispatchTopCursorClick(app, false, 1);
+            app.dispatchKeySym(0xff0d, 0x0d);
+        };
+        fireAllInputs();
+        app.showWhatsNew = true;  fireAllInputs(); app.showWhatsNew = false;
+        app.showWelcome = true;   fireAllInputs(); app.showWelcome = false;
+        t->showStartPage = true;  fireAllInputs(); t->showStartPage = false;
+        std::fprintf(stderr, "[test] Pre-frame & overlay input safety check PASSED!\n");
         const bool isYtVideo = (std::strstr(testUrl, "youtube.com/watch") != nullptr);
         int finishedWait = 0;
         int framesAtFinish = 0;
