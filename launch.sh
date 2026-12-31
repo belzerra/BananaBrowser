@@ -383,8 +383,26 @@ if [ "$1" = "--headless-test" ]; then
   exit $?
 fi
 
-"$DIR/BananaBrowser" "$@" >> "$LOG_FILE" 2>&1
-RC=$?
+CRASH_RESTARTS=0
+while true; do
+  START_TS=$(date +%s 2>/dev/null || echo 0)
+  "$DIR/BananaBrowser" "$@" >> "$LOG_FILE" 2>&1
+  RC=$?
+  END_TS=$(date +%s 2>/dev/null || echo 0)
+  RUN_SEC=$((END_TS - START_TS))
+
+  # Auto-recover once on unexpected signal crash (SIGABRT=134, SIGSEGV=139, etc.)
+  # Skip on normal exit (0), SIGINT (130), SIGTERM (143), or immediate boot crash (<3s) to prevent loops.
+  if [ "$RC" -gt 128 ] && [ "$RC" -ne 130 ] && [ "$RC" -ne 143 ] && [ "$CRASH_RESTARTS" -lt 1 ] && [ "$RUN_SEC" -ge 3 ]; then
+    CRASH_RESTARTS=$((CRASH_RESTARTS + 1))
+    echo 0 > /sys/class/backlight/backlight0/bl_power 2>/dev/null || true
+    echo 0 > /sys/class/backlight/backlight1/bl_power 2>/dev/null || true
+    printf '\n[watchdog] BananaBrowser crashed (exit=%s after %ss) — auto-restarting once...\n' "$RC" "$RUN_SEC" >> "$LOG_FILE"
+    sleep 1
+    continue
+  fi
+  break
+done
 
 restore_power
 exit $RC
