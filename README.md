@@ -5,6 +5,18 @@ Native dual-screen web browser built for **BananaOS** on the **Anbernic RG DS** 
 - **Top Screen:** Hardware-accelerated zero-copy web rendering (WPE WebKit + Mali-G52 Panfrost via native DMA-BUF Pool, with automatic SHM fallback) with smooth 60 Hz kinetic touch scrolling, fullscreen video, ALSA audio, and microphone permission support (`getUserMedia`).
 - **Bottom Screen:** Native dual-screen (`DUAL-KMSDRM`) touch & gamepad interface featuring a compact URL bar, tabs with favicons, Bookmarks / History / Downloads, live performance monitor (optional, in Debug), on-screen keyboard, and dual-screen Settings.
 
+## 📸 Screenshots
+
+| Start Page & Keyboard | Trackpad & Scroll Strip | Library (Bookmarks) |
+| :---: | :---: | :---: |
+| ![Start Page & Keyboard](docs/screenshots/01-start-and-keyboard.png) | ![Trackpad & Scroll Strip](docs/screenshots/03-trackpad.png) | ![Library Bookmarks](docs/screenshots/04-library-bookmarks.png) |
+| Custom 3×3 bookmark grid, search bar, tabs, and embedded keyboard | Virtual cursor, drag trackpad, touch scroll strip, zoom, and quick click | Per-bookmark `JS ON/OFF`, `AUTO/MOB/PC`, and Reading Mode toggles |
+
+| Language Setup (6 Languages) | Dual-Screen Settings | What's New Screen |
+| :---: | :---: | :---: |
+| ![Language Setup](docs/screenshots/02-language-select.png) | ![Dual-Screen Settings](docs/screenshots/05-settings-grid.png) | ![What's New](docs/screenshots/06-whats-new.png) |
+| Guided first-run setup supporting PT-BR, EN, ES, RU, FR, and DE | Rounded category cards paired with live contextual descriptions on top | Automatic changelog summary displayed once after each update |
+
 ## ✨ Highlights
 
 - **Modern Web Support:** Works with YouTube, Discord, Telegram Web, RetroAchievements, and modern web apps.

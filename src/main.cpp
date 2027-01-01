@@ -10081,10 +10081,12 @@ int main(int argc, char** argv) {
     InstallCrashHandler();
     bool headlessTest = false;
     bool safeModeArg = false;
+    std::string captureDir;
     std::vector<const char*> posArgs;
     for (int ai = 1; ai < argc; ++ai) {
         if (std::strcmp(argv[ai], "--headless-test") == 0) headlessTest = true;
         else if (std::strcmp(argv[ai], "--safe-mode") == 0) safeModeArg = true;
+        else if (std::strcmp(argv[ai], "--capture-shots") == 0 && ai + 1 < argc) captureDir = argv[++ai];
         else if (argv[ai][0] != '\0' && argv[ai][0] != '-') posArgs.push_back(argv[ai]);
     }
     if (headlessTest) {
@@ -10611,12 +10613,19 @@ int main(int argc, char** argv) {
     }
 
     if (!g_dualWindows) {
-        SDL_Rect dispRect{};
-        if (SDL_GetDisplayBounds(0, &dispRect) == 0 && dispRect.w >= 640 && dispRect.h >= 480) {
-            g_totalW = dispRect.w;
-            g_panelH = dispRect.h;
-            g_panelW = dispRect.w / 2;
-            g_uiScale = static_cast<float>(g_panelH) / 480.0f;
+        if (!captureDir.empty()) {
+            g_panelW = 640;
+            g_panelH = 480;
+            g_totalW = 1280;
+            g_uiScale = 1.0f;
+        } else {
+            SDL_Rect dispRect{};
+            if (SDL_GetDisplayBounds(0, &dispRect) == 0 && dispRect.w >= 640 && dispRect.h >= 480) {
+                g_totalW = dispRect.w;
+                g_panelH = dispRect.h;
+                g_panelW = dispRect.w / 2;
+                g_uiScale = static_cast<float>(g_panelH) / 480.0f;
+            }
         }
         window = SDL_CreateWindow(
             "BananaBrowser",
@@ -10809,6 +10818,117 @@ int main(int argc, char** argv) {
     app.lastActivityMs = SDL_GetTicks();
     app.lastBottomTouchMs = SDL_GetTicks();
     app.restoreSessionOrDefault();
+
+    if (!captureDir.empty() && !g_dualWindows) {
+        fs::create_directories(captureDir);
+        app.lang = Lang::En;
+        app.theme = ThemeMode::Dark;
+        app.accentIdx = 0;
+        app.clockStr = "14:32";
+        app.battery.percent = 84;
+        app.battery.charging = false;
+        app.showPerfMonitor = false;
+        ApplyBananaTheme(app.theme, app.accentIdx);
+
+        auto saveRegionPpm = [&](const std::string& path, int rx, int ry, int rw, int rh) {
+            std::vector<unsigned char> rgba(static_cast<size_t>(rw) * rh * 4);
+            glPixelStorei(GL_PACK_ALIGNMENT, 1);
+            glReadPixels(rx, ry, rw, rh, GL_RGBA, GL_UNSIGNED_BYTE, rgba.data());
+            std::ofstream out(path, std::ios::binary);
+            out << "P6\n" << rw << " " << rh << "\n255\n";
+            std::vector<unsigned char> rowRgb(static_cast<size_t>(rw) * 3);
+            for (int y = rh - 1; y >= 0; --y) {
+                const unsigned char* src = rgba.data() + static_cast<size_t>(y) * rw * 4;
+                for (int x = 0; x < rw; ++x) {
+                    rowRgb[x * 3 + 0] = src[x * 4 + 0];
+                    rowRgb[x * 3 + 1] = src[x * 4 + 1];
+                    rowRgb[x * 3 + 2] = src[x * 4 + 2];
+                }
+                out.write(reinterpret_cast<const char*>(rowRgb.data()), static_cast<std::streamsize>(rowRgb.size()));
+            }
+        };
+
+        auto renderShot = [&](const char* name) {
+            for (int f = 0; f < 3; ++f) {
+                ImGui_ImplOpenGL3_NewFrame();
+                ImGui_ImplSDL2_NewFrame();
+                ImGui::NewFrame();
+                DrawTopScreen(app);
+                DrawBottomScreen(app);
+                ImGui::Render();
+                glViewport(0, 0, g_totalW, g_panelH);
+                glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+                glClear(GL_COLOR_BUFFER_BIT);
+                ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
+            }
+            saveRegionPpm(captureDir + "/" + name + "_top.ppm", 0, 0, g_panelW, g_panelH);
+            saveRegionPpm(captureDir + "/" + name + "_bottom.ppm", g_panelW, 0, g_panelW, g_panelH);
+            std::fprintf(stderr, "[capture] Saved %s (%dx%d x2)\n", name, g_panelW, g_panelH);
+        };
+
+        // Populate realistic demo state (bookmarks & tab)
+        app.bookmarks = {
+            {"YouTube", "https://m.youtube.com/", BookmarkUaMode::Mobile, false, false},
+            {"RetroAchievements", "https://retroachievements.org/", BookmarkUaMode::Default, false, false},
+            {"Wikipedia", "https://en.m.wikipedia.org/", BookmarkUaMode::Mobile, true, false},
+            {"DuckDuckGo Lite", "https://lite.duckduckgo.com/", BookmarkUaMode::Default, false, true},
+            {"Discord", "https://discord.com/app", BookmarkUaMode::Desktop, false, false},
+            {"Telegram Web", "https://web.telegram.org/k/", BookmarkUaMode::Default, false, false},
+            {"GitHub", "https://github.com/belzerra/BananaBrowser", BookmarkUaMode::Default, false, false},
+            {"GameFAQs", "https://gamefaqs.gamespot.com/", BookmarkUaMode::Mobile, true, true},
+            {"Internet Archive", "https://archive.org/", BookmarkUaMode::Default, false, false}
+        };
+        app.currentTab()->showStartPage = true;
+        app.currentTab()->title = "New Tab";
+        app.userName = "Player";
+
+        // 1. Start Page + Keyboard
+        app.showWelcome = false;
+        app.showWhatsNew = false;
+        app.mode = DeckMode::Keyboard;
+        app.trackpadMode = false;
+        app.typeToPage = false;
+        app.cursorVisible = false;
+        renderShot("01_start_keyboard");
+
+        // 2. Language Select (Welcome Step 1)
+        app.showWelcome = true;
+        app.welcomeStep = 1;
+        app.welcomeStepStartMs = 0;
+        app.welcomeFocusIdx = 1;
+        renderShot("02_language_select");
+
+        // 3. Trackpad & Scroll Strip
+        app.showWelcome = false;
+        app.mode = DeckMode::Keyboard;
+        app.trackpadMode = true;
+        app.cursorVisible = true;
+        app.cursorX = g_panelW * 0.56f;
+        app.cursorY = g_panelH * 0.52f;
+        app.cursorLastMoveMs = SDL_GetTicks();
+        renderShot("03_trackpad");
+
+        // 4. Library -> Bookmarks (JS ON/OFF, Mode, Reader)
+        app.trackpadMode = false;
+        app.cursorVisible = false;
+        app.mode = DeckMode::Library;
+        app.libSub = LibrarySubTab::Bookmarks;
+        app.libRowIdx = 0;
+        renderShot("04_library_bookmarks");
+
+        // 5. Dual-Screen Settings Grid
+        app.mode = DeckMode::Settings;
+        app.settingsInCategory = false;
+        app.settingsRowIdx = 0;
+        renderShot("05_settings_grid");
+
+        // 6. What's New (v0.0.8)
+        app.mode = DeckMode::Keyboard;
+        app.showWhatsNew = true;
+        renderShot("06_whats_new");
+
+        app.running = false;
+    }
 
     uint32_t lastRenderMs = 0;
     bool l2Held = false;
