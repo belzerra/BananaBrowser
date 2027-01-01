@@ -377,29 +377,47 @@ export WEBKIT_GST_DMABUF_SINK_ENABLED=1
 
 chmod +x "$DIR/BananaBrowser" "$DIR/wpe-exec/WPEWebProcess" "$DIR/wpe-exec/WPEWebProcess.bin" "$DIR/wpe-exec/WPEGPUProcess" "$DIR/wpe-exec/WPEGPUProcess.bin" "$DIR/wpe-exec/WPENetworkProcess" "$DIR/gst-plugin-scanner" 2>/dev/null
 
-if [ "$1" = "--headless-test" ]; then
-  export SDL_VIDEODRIVER=dummy
-  "$DIR/BananaBrowser" "$@" >> "$LOG_FILE" 2>&1
-  exit $?
-fi
+for arg in "$@"; do
+  if [ "$arg" = "--headless-test" ]; then
+    export SDL_VIDEODRIVER=dummy
+    "$DIR/BananaBrowser" "$@" >> "$LOG_FILE" 2>&1
+    exit $?
+  fi
+done
 
 CRASH_RESTARTS=0
+EXTRA_SAFE_FLAG=""
 while true; do
   START_TS=$(date +%s 2>/dev/null || echo 0)
-  "$DIR/BananaBrowser" "$@" >> "$LOG_FILE" 2>&1
+  if [ -n "$EXTRA_SAFE_FLAG" ]; then
+    "$DIR/BananaBrowser" "$EXTRA_SAFE_FLAG" "$@" >> "$LOG_FILE" 2>&1
+  else
+    "$DIR/BananaBrowser" "$@" >> "$LOG_FILE" 2>&1
+  fi
   RC=$?
   END_TS=$(date +%s 2>/dev/null || echo 0)
   RUN_SEC=$((END_TS - START_TS))
 
-  # Auto-recover once on unexpected signal crash (SIGABRT=134, SIGSEGV=139, etc.)
-  # Skip on normal exit (0), SIGINT (130), SIGTERM (143), or immediate boot crash (<3s) to prevent loops.
-  if [ "$RC" -gt 128 ] && [ "$RC" -ne 130 ] && [ "$RC" -ne 143 ] && [ "$CRASH_RESTARTS" -lt 1 ] && [ "$RUN_SEC" -ge 3 ]; then
-    CRASH_RESTARTS=$((CRASH_RESTARTS + 1))
-    echo 0 > /sys/class/backlight/backlight0/bl_power 2>/dev/null || true
-    echo 0 > /sys/class/backlight/backlight1/bl_power 2>/dev/null || true
-    printf '\n[watchdog] BananaBrowser crashed (exit=%s after %ss) — auto-restarting once...\n' "$RC" "$RUN_SEC" >> "$LOG_FILE"
-    sleep 1
-    continue
+  if [ "$CRASH_RESTARTS" -lt 1 ]; then
+    # Early crash (<10s) with SIGABRT (134) or SIGSEGV (139): relaunch once in --safe-mode
+    if { [ "$RC" -eq 134 ] || [ "$RC" -eq 139 ]; } && [ "$RUN_SEC" -lt 10 ]; then
+      CRASH_RESTARTS=$((CRASH_RESTARTS + 1))
+      EXTRA_SAFE_FLAG="--safe-mode"
+      echo 0 > /sys/class/backlight/backlight0/bl_power 2>/dev/null || true
+      echo 0 > /sys/class/backlight/backlight1/bl_power 2>/dev/null || true
+      printf '\n[watchdog] Early crash (exit=%s after %ss) — relaunching once with --safe-mode...\n' "$RC" "$RUN_SEC" >> "$LOG_FILE"
+      sleep 1
+      continue
+    fi
+    # Mid-session signal crash (>=10s, excluding SIGINT=130 / SIGTERM=143): relaunch once to restore session
+    if [ "$RC" -gt 128 ] && [ "$RC" -ne 130 ] && [ "$RC" -ne 143 ] && [ "$RUN_SEC" -ge 10 ]; then
+      CRASH_RESTARTS=$((CRASH_RESTARTS + 1))
+      echo 0 > /sys/class/backlight/backlight0/bl_power 2>/dev/null || true
+      echo 0 > /sys/class/backlight/backlight1/bl_power 2>/dev/null || true
+      printf '\n[watchdog] Mid-session crash (exit=%s after %ss) — auto-restarting once...\n' "$RC" "$RUN_SEC" >> "$LOG_FILE"
+      sleep 1
+      continue
+    fi
   fi
   break
 done

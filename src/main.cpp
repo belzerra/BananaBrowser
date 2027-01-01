@@ -2876,6 +2876,15 @@ enum class KbLayer {
     CyrillicExtra
 };
 
+enum class TabLifecycleState {
+    UNINITIALIZED = 0,
+    STARTING,
+    READY_FIRST_FRAME,
+    RECYCLING,
+    HIBERNATED,
+    ERROR
+};
+
 struct Bookmark {
     std::string title;
     std::string url;
@@ -2904,6 +2913,8 @@ struct WebTab {
     uint32_t lastCrashMs = 0;
     bool intentionalRecycle = false;
     bool blockOldProcessCommits = false;
+    uint64_t generation = 1;
+    TabLifecycleState state = TabLifecycleState::UNINITIALIZED;
     BookmarkUaMode uaOverride = BookmarkUaMode::Default;
     bool hasSiteColor = false;
     ImVec4 siteColor = ImVec4(0.0f, 0.0f, 0.0f, 1.0f);
@@ -2948,9 +2959,39 @@ struct DmabufEntryData {
     struct gbm_bo* bo = nullptr;
     int fd = -1;
     EGLImageKHR eglImg = EGL_NO_IMAGE_KHR;
+    uint64_t generation = 0;
 };
 
-static struct wpe_dmabuf_pool_entry* OnDmabufCreateEntry(void*) {
+static constexpr const char* kStateLockPath = "/tmp/banana_state.lock";
+
+static void WriteStateLock(const char* stage) {
+    std::ofstream f(kStateLockPath, std::ios::trunc);
+    if (f && stage) f << stage << "\n";
+}
+
+static std::string ReadStateLock() {
+    std::ifstream f(kStateLockPath);
+    std::string s;
+    if (f) std::getline(f, s);
+    return s;
+}
+
+static void ClearStateLock() {
+    std::error_code ec;
+    fs::remove(kStateLockPath, ec);
+}
+
+static void SafeReleaseDmabufEntry(struct wpe_view_backend_dmabuf_pool_fdo* pool,
+                                   struct wpe_dmabuf_pool_entry* entry,
+                                   uint64_t expectedGen) {
+    if (!pool || !entry) return;
+    auto* ed = static_cast<DmabufEntryData*>(wpe_dmabuf_pool_entry_get_user_data(entry));
+    if (!ed || ed->generation != expectedGen) return;
+    if (*reinterpret_cast<void* const*>(entry) == nullptr) return;
+    wpe_view_backend_dmabuf_pool_fdo_dispatch_release_entry(pool, entry);
+}
+
+static struct wpe_dmabuf_pool_entry* OnDmabufCreateEntry(void* data) {
     if (!g_gbmDev || g_eglDpy == EGL_NO_DISPLAY || !g_eglCreateImageKHR) return nullptr;
 
     struct gbm_bo* bo = nullptr;
@@ -3044,7 +3085,13 @@ static struct wpe_dmabuf_pool_entry* OnDmabufCreateEntry(void*) {
         gbm_bo_destroy(bo);
         return nullptr;
     }
-    auto* ed = new DmabufEntryData{bo, fd, img};
+    uint64_t entryGen = 0;
+    {
+        std::lock_guard<std::mutex> lk(g_dmabufMtx);
+        auto* tab = static_cast<WebTab*>(data);
+        if (tab && g_liveTabs.count(tab)) entryGen = tab->generation;
+    }
+    auto* ed = new DmabufEntryData{bo, fd, img, entryGen};
     wpe_dmabuf_pool_entry_set_user_data(entry, ed);
     return entry;
 }
@@ -3078,11 +3125,16 @@ static void OnDmabufDestroyEntry(void* data, struct wpe_dmabuf_pool_entry* entry
 static void OnDmabufCommitEntry(void* data, struct wpe_dmabuf_pool_entry* entry) {
     struct wpe_dmabuf_pool_entry* toRelease = nullptr;
     struct wpe_view_backend_dmabuf_pool_fdo* pool = nullptr;
+    uint64_t curGen = 0;
     bool firstFrame = false;
     {
         std::lock_guard<std::mutex> lk(g_dmabufMtx);
         auto* tab = static_cast<WebTab*>(data);
         if (!tab || !g_liveTabs.count(tab) || !tab->dmabufPool || tab->blockOldProcessCommits) return;
+        curGen = tab->generation;
+        if (auto* ed = static_cast<DmabufEntryData*>(wpe_dmabuf_pool_entry_get_user_data(entry))) {
+            ed->generation = curGen;
+        }
         if (tab->pendingDmabufEntry) {
             toRelease = tab->pendingDmabufEntry;
             pool = tab->dmabufPool;
@@ -3090,14 +3142,16 @@ static void OnDmabufCommitEntry(void* data, struct wpe_dmabuf_pool_entry* entry)
         tab->pendingDmabufEntry = entry;
         tab->eglImgDirty = true;
         tab->hasValidFrame = true;
+        tab->state = TabLifecycleState::READY_FIRST_FRAME;
         tab->needsFrameComplete = true;
         tab->framesReceived++;
         firstFrame = (tab->framesReceived == 1);
     }
     if (toRelease && pool) {
-        wpe_view_backend_dmabuf_pool_fdo_dispatch_release_entry(pool, toRelease);
+        SafeReleaseDmabufEntry(pool, toRelease, curGen);
     }
     if (firstFrame) {
+        ClearStateLock();
         std::fprintf(stderr, "[wpe] First ZERO-COPY DMA-BUF Pool frame received: %dx%d!\n", g_webW, g_webH);
     }
 }
@@ -3166,9 +3220,11 @@ static void OnExportFdoEglImage(void* data, struct wpe_fdo_egl_exported_image* i
     tab->pendingEglImg = image;
     tab->eglImgDirty = true;
     tab->hasValidFrame = true;
+    tab->state = TabLifecycleState::READY_FIRST_FRAME;
     tab->needsFrameComplete = true; // paced to VSync after SDL_GL_SwapWindow!
     tab->framesReceived++;
     if (tab->framesReceived == 1) {
+        ClearStateLock();
         std::fprintf(stderr, "[wpe] First HW EGLImage frame received: %ux%u\n",
                      wpe_fdo_egl_exported_image_get_width(image),
                      wpe_fdo_egl_exported_image_get_height(image));
@@ -3208,8 +3264,10 @@ static void OnExportShmBuffer(void* data, struct wpe_fdo_shm_exported_buffer* bu
             }
             tab->texDirty = true;
             tab->hasValidFrame = true;
+            tab->state = TabLifecycleState::READY_FIRST_FRAME;
             tab->framesReceived++;
             if (tab->framesReceived == 1) {
+                ClearStateLock();
                 std::fprintf(stderr, "[wpe] First SHM frame received: %dx%d (stride=%d)\n", w, h, stride);
             }
         }
@@ -3421,6 +3479,7 @@ struct AppState {
 
     bool running = true;
     bool hasGl = true;
+    bool safeMode = false;
     bool useEgl = false;
     bool useDmabufPool = false;
     bool jsEnabled = true;
@@ -3458,7 +3517,40 @@ struct AppState {
     }
 
     bool isDarkUi() const { return theme != ThemeMode::Light; }
-    bool isProfile1Gb() const { return totalRamMb < 1536 || dbgForce1Gb; }
+    bool isProfile1Gb() const {
+        static const bool s_envForce1Gb = []() {
+            const char* e = std::getenv("BANANA_FORCE_1GB");
+            return e && e[0] == '1';
+        }();
+        return totalRamMb < 1536 || dbgForce1Gb || s_envForce1Gb;
+    }
+
+    // Single centralized gatekeeper for all WPE user-interaction dispatches (scroll, pointer, touch, keyboard)
+    bool canDispatchWebInput(const WebTab* t) const {
+        if (!t || tabs.empty() || showWelcome || showWhatsNew || cinemaMode) return false;
+        if (t->state != TabLifecycleState::READY_FIRST_FRAME) return false;
+        if (t->is_hibernated || t->intentionalRecycle || t->showStartPage) return false;
+        if (!t->webView || !t->wpeBackend || !t->hasValidFrame || t->framesReceived <= 0) return false;
+        return true;
+    }
+
+    void reloadErrorTab(WebTab* t) {
+        if (!t) return;
+        t->crashCount = 0;
+        t->state = TabLifecycleState::STARTING;
+        t->loading = true;
+        t->loadFinished = false;
+        t->framesReceived = 0;
+        if (t->is_hibernated || !t->webView) {
+            wakeTab(t);
+        } else if (!t->url.empty()) {
+            webkit_web_view_load_uri(t->webView, t->url.c_str());
+        } else {
+            webkit_web_view_reload(t->webView);
+        }
+        markTopDirty(3);
+        markBottomDirty(3);
+    }
 
     bool isTabMobile(const WebTab* t) const {
         if (t && t->uaOverride == BookmarkUaMode::Mobile) return true;
@@ -3635,9 +3727,12 @@ static std::string RewriteUrlForMode(const std::string& url, bool wantMobile) {
         struct wpe_dmabuf_pool_entry* p2 = nullptr;
         struct wpe_dmabuf_pool_entry* p3 = nullptr;
         struct wpe_view_backend_dmabuf_pool_fdo* pool = nullptr;
+        uint64_t releaseGen = 0;
         {
             std::lock_guard<std::mutex> lk(g_dmabufMtx);
             pool = t->dmabufPool;
+            releaseGen = t->generation;
+            t->generation++;
             t->blockOldProcessCommits = true;
             p1 = t->pendingDmabufEntry; t->pendingDmabufEntry = nullptr;
             p2 = t->retiredDmabufEntry; t->retiredDmabufEntry = nullptr;
@@ -3647,9 +3742,9 @@ static std::string RewriteUrlForMode(const std::string& url, bool wantMobile) {
             t->needsFrameComplete = false;
         }
         if (processStillAlive && pool) {
-            if (p1) wpe_view_backend_dmabuf_pool_fdo_dispatch_release_entry(pool, p1);
-            if (p2) wpe_view_backend_dmabuf_pool_fdo_dispatch_release_entry(pool, p2);
-            if (p3) wpe_view_backend_dmabuf_pool_fdo_dispatch_release_entry(pool, p3);
+            if (p1) SafeReleaseDmabufEntry(pool, p1, releaseGen);
+            if (p2) SafeReleaseDmabufEntry(pool, p2, releaseGen);
+            if (p3) SafeReleaseDmabufEntry(pool, p3, releaseGen);
         }
         if (t->pendingEglImg) {
             if (processStillAlive && t->exportable) {
@@ -3674,6 +3769,7 @@ static std::string RewriteUrlForMode(const std::string& url, bool wantMobile) {
     void teardownTabView(WebTab* t) {
         if (!t || !t->webView) return;
         t->is_hibernated = true;
+        t->state = TabLifecycleState::HIBERNATED;
         t->loading = false;
         t->zoomDirty = false;
 
@@ -3694,19 +3790,22 @@ static std::string RewriteUrlForMode(const std::string& url, bool wantMobile) {
             struct wpe_dmabuf_pool_entry* p2 = nullptr;
             struct wpe_dmabuf_pool_entry* p3 = nullptr;
             struct wpe_view_backend_dmabuf_pool_fdo* pool = nullptr;
+            uint64_t releaseGen = 0;
             {
                 std::lock_guard<std::mutex> lk(g_dmabufMtx);
                 pool = t->dmabufPool;
                 t->dmabufPool = nullptr;
+                releaseGen = t->generation;
+                t->generation++;
                 p1 = t->pendingDmabufEntry; t->pendingDmabufEntry = nullptr;
                 p2 = t->retiredDmabufEntry; t->retiredDmabufEntry = nullptr;
                 p3 = t->currentDmabufEntry; t->currentDmabufEntry = nullptr;
                 t->hasValidFrame = false;
             }
             if (pool) {
-                if (p1) wpe_view_backend_dmabuf_pool_fdo_dispatch_release_entry(pool, p1);
-                if (p2) wpe_view_backend_dmabuf_pool_fdo_dispatch_release_entry(pool, p2);
-                if (p3) wpe_view_backend_dmabuf_pool_fdo_dispatch_release_entry(pool, p3);
+                if (p1) SafeReleaseDmabufEntry(pool, p1, releaseGen);
+                if (p2) SafeReleaseDmabufEntry(pool, p2, releaseGen);
+                if (p3) SafeReleaseDmabufEntry(pool, p3, releaseGen);
             }
         }
 
@@ -4805,16 +4904,25 @@ try {
         if (domainChanged) {
             t->hasSiteColor = false;
         }
-        // Profile 1GB (no swap): recycle WPEWebProcess on domain change or high RSS (>260MB) to release fragmented JS/Skia heap
-        // without destroying WebKitWebView/EGL exportable mid-frame (fixes RG DS+ SIGABRT on cross-domain navigation!).
-        if (isProfile1Gb() && !t->is_hibernated && t->webView && !t->url.empty() &&
-            (domainChanged || GetWpeWebProcessRssMb() > 260)) {
-            std::fprintf(stderr, "[mem] Recycling WPEWebProcess in-tab (domainChanged=%d) -> %s\n",
-                         domainChanged ? 1 : 0, url.c_str());
+        // Profile 1GB (no swap): recycle WPEWebProcess only under real RAM pressure (MemAvailable < 200MB or WebProcess RSS > 260MB),
+        // avoiding unnecessary process teardown when plenty of RAM is free!
+        static const bool s_envForceRecycle = []() {
+            const char* e = std::getenv("BANANA_FORCE_RECYCLE");
+            return e && e[0] == '1';
+        }();
+        const size_t availNowMb = isProfile1Gb() ? GetMemAvailableMb() : 9999u;
+        const size_t webRssNowMb = (isProfile1Gb() && domainChanged) ? GetWpeWebProcessRssMb() : 0u;
+        const bool shouldRecycle1Gb = !safeMode && isProfile1Gb() && !t->is_hibernated && t->webView && !t->url.empty() &&
+            ((domainChanged && (availNowMb < 200 || webRssNowMb > 260 || s_envForceRecycle)) || availNowMb < 150);
+
+        t->crashCount = 0;
+        if (shouldRecycle1Gb) {
+            std::fprintf(stderr, "[mem] Recycling WPEWebProcess in-tab (domainChanged=%d avail=%zuMB webRSS=%zuMB) -> %s\n",
+                         domainChanged ? 1 : 0, availNowMb, webRssNowMb, url.c_str());
             t->intentionalRecycle = true;
+            t->state = TabLifecycleState::RECYCLING;
             webkit_web_view_stop_loading(t->webView);
-            // Release all DMA-BUF/EGL frame entries BEFORE killing the old WPEWebProcess,
-            // otherwise their wl_resource pointers become dangling and SIGSEGV on the next frame release!
+            // Release all DMA-BUF/EGL frame entries and advance generation BEFORE killing the old WPEWebProcess!
             detachTabFramesBeforeProcessReset(t, true);
             webkit_web_view_terminate_web_process(t->webView);
             malloc_trim(0);
@@ -4823,6 +4931,7 @@ try {
             webkit_settings_set_user_agent(ws, SelectUserAgentForUrl(isTabMobile(t), url, dbgUaMode));
             webkit_settings_set_enable_javascript(ws, (jsEnabled && !t->jsDisabled) ? TRUE : FALSE);
             t->url = url;
+            t->state = TabLifecycleState::STARTING;
             webkit_web_view_load_uri(t->webView, url.c_str());
         } else if (t->is_hibernated || !t->webView) {
             t->url = url;
@@ -4832,12 +4941,17 @@ try {
             webkit_settings_set_user_agent(ws, SelectUserAgentForUrl(isTabMobile(t), url, dbgUaMode));
             webkit_settings_set_enable_javascript(ws, (jsEnabled && !t->jsDisabled) ? TRUE : FALSE);
             t->url = url;
+            if (!t->hasValidFrame || t->state == TabLifecycleState::ERROR) {
+                t->state = TabLifecycleState::STARTING;
+            }
             webkit_web_view_load_uri(t->webView, url.c_str());
         }
         t->loading = true;
         t->loadFinished = false;
         t->loadProgress = 0.08;
-        t->framesReceived = 0;
+        if (!t->hasValidFrame) {
+            t->framesReceived = 0;
+        }
         t->startPageFinishAtMs = 0;
         t->startPageNavStartMs = SDL_GetTicks();
         if (t->showStartPage) {
@@ -4852,7 +4966,15 @@ try {
 
     void wakeTab(WebTab* t) {
         if (!t || t->webView) return;
+        {
+            std::lock_guard<std::mutex> lk(g_dmabufMtx);
+            t->generation++;
+            t->blockOldProcessCommits = false;
+        }
         t->is_hibernated = false;
+        t->state = TabLifecycleState::STARTING;
+        t->hasValidFrame = false;
+        t->framesReceived = 0;
         t->loading = true;
         t->loadFinished = false;
         t->loadProgress = 0.08;
@@ -4992,6 +5114,7 @@ try {
 
         if (lazyHibernated) {
             t->is_hibernated = true;
+            t->state = TabLifecycleState::HIBERNATED;
             t->loading = false;
             t->loadFinished = false;
             tabs.push_back(t);
@@ -5055,12 +5178,10 @@ try {
     }
 
     void dispatchSmoothScroll(double dx, double dy, int ix = -1, int iy = -1) {
-        if (tabs.empty() || showWelcome || showWhatsNew || cinemaMode) return;
         if (!std::isfinite(dx) || !std::isfinite(dy)) return;
         if (std::abs(dx) < 0.01 && std::abs(dy) < 0.01) return;
-        WebTab* t = currentTab();
-        if (!t || t->is_hibernated || t->intentionalRecycle || !t->webView || !t->wpeBackend || t->showStartPage) return;
-        if (!t->hasValidFrame || t->framesReceived <= 0) return;
+        WebTab* t = tabs.empty() ? nullptr : currentTab();
+        if (!canDispatchWebInput(t)) return;
         if (ix < 0) ix = g_webW / 2;
         else ix = std::clamp(PanelToWebX(static_cast<float>(ix)), 0, g_webW - 1);
         if (iy < 0) iy = g_webH / 2;
@@ -5080,10 +5201,8 @@ try {
     }
 
     void dispatchKeySym(uint32_t keySym, uint32_t hwCode = 0) {
-        if (tabs.empty() || showWelcome || showWhatsNew || cinemaMode) return;
-        WebTab* t = currentTab();
-        if (!t || t->is_hibernated || t->intentionalRecycle || !t->webView || !t->wpeBackend || t->showStartPage) return;
-        if (!t->hasValidFrame || t->framesReceived <= 0) return;
+        WebTab* t = tabs.empty() ? nullptr : currentTab();
+        if (!canDispatchWebInput(t)) return;
         uint32_t ms = SDL_GetTicks();
         struct wpe_input_keyboard_event down = { ms, keySym, hwCode, true, 0 };
         struct wpe_input_keyboard_event up   = { ms + 10, keySym, hwCode, false, 0 };
@@ -5193,7 +5312,14 @@ static void DispatchTopTouch(AppState& app, float x, float y, bool down, bool pr
         return;
     }
 
-    if (!t->wpeBackend) return;
+    if (t->state == TabLifecycleState::ERROR) {
+        if (!down && prevDown) {
+            app.reloadErrorTab(t);
+        }
+        return;
+    }
+
+    if (!app.canDispatchWebInput(t)) return;
 
     if (down && !prevDown) {
         // Touching immediately halts any ongoing kinetic momentum scroll
@@ -5315,9 +5441,7 @@ static void DispatchTopCursorMove(AppState& app, float newX, float newY) {
     if (now - s_lastWebMotionMs < 28u) return; // 60Hz visual cursor, ~35Hz DOM hover coalescing
     s_lastWebMotionMs = now;
     WebTab* t = app.currentTab();
-    if (!app.showWelcome && !app.showWhatsNew && !app.cinemaMode &&
-        !t->is_hibernated && !t->intentionalRecycle && !t->showStartPage &&
-        t->hasValidFrame && t->framesReceived > 0 && t->wpeBackend) {
+    if (app.canDispatchWebInput(t)) {
         struct wpe_input_pointer_event ev{};
         ev.type = wpe_input_pointer_event_type_motion;
         ev.time = now;
@@ -5379,8 +5503,11 @@ static void DispatchTopCursorClick(AppState& app, bool down, uint32_t button = 1
         return;
     }
 
-    if (app.showWelcome || app.showWhatsNew || app.cinemaMode) return;
-    if (!t || t->is_hibernated || t->intentionalRecycle || !t->wpeBackend || !t->hasValidFrame || t->framesReceived <= 0) return;
+    if (t && t->state == TabLifecycleState::ERROR) {
+        if (!down) app.reloadErrorTab(t);
+        return;
+    }
+    if (!app.canDispatchWebInput(t)) return;
     if (down && !app.typeToPage) {
         app.typeToPage = true;
         app.markBottomDirty(2);
@@ -5643,6 +5770,7 @@ static void OnWebProcessTerminated(WebKitWebView* view, WebKitWebProcessTerminat
         setenv("BANANA_USE_HW_GPU", "0", 1);
         setenv("WEBKIT_GST_DMABUF_SINK_ENABLED", "0", 1);
         t->crashCount = 0;
+        t->state = TabLifecycleState::STARTING;
         webkit_web_view_reload(view);
         return;
     }
@@ -5654,12 +5782,16 @@ static void OnWebProcessTerminated(WebKitWebView* view, WebKitWebProcessTerminat
             t->loading = false;
             t->startPageLoading = false;
             t->showStartPage = false;
-            app->showTopToast(Tr(app->lang, "Página fechou — toque em ↻", "Page crashed — tap ↻", "La página se cerró — toca ↻", "Сбой страницы — нажмите ↻", "Page plantée — touchez ↻", "Seitenabsturz — tippe ↻"), 2600);
-            if (app) app->markBottomDirty(2);
-            std::fprintf(stderr, "[wpe] Crash-loop guard triggered (%d crashes in 90s) — stopped auto-reload.\n", t->crashCount);
+            t->state = TabLifecycleState::ERROR;
+            if (app) {
+                app->markTopDirty(3);
+                app->markBottomDirty(3);
+            }
+            std::fprintf(stderr, "[wpe] Crash-loop guard triggered (%d crashes in 90s) — entered local ERROR screen.\n", t->crashCount);
             std::fflush(stderr);
             return;
         }
+        t->state = TabLifecycleState::STARTING;
     }
     if (app) app->markBottomDirty(2);
     webkit_web_view_reload(view);
@@ -7033,11 +7165,70 @@ static void DrawSettingsTop(AppState& app) {
     }
 }
 
+static void DrawTabErrorScreen(AppState& app, WebTab* tab) {
+    ImDrawList* dl = ImGui::GetBackgroundDrawList();
+    const BananaPalette pal = GetEffectivePalette(app);
+    const ActiveAccent acc = GetActiveAccent(app);
+    const Lang L = app.lang;
+    const float W = static_cast<float>(g_panelW);
+    const float H = static_cast<float>(g_panelH);
+
+    dl->AddRectFilled(ImVec2(0, 0), ImVec2(W, H), ImGui::ColorConvertFloat4ToU32(pal.screenBg));
+    ImVec2 cMin(Sx(54.0f), Sx(82.0f));
+    ImVec2 cMax(W - Sx(54.0f), H - Sx(82.0f));
+    DrawBananaBox(dl, cMin, cMax, Sx(18.0f), pal.panelBand, pal.panelBody, pal.panelLow, pal.edge, pal.shadow, 2.0f);
+
+    ImFont* fBold = app.fontBold ? app.fontBold : ImGui::GetFont();
+    ImFont* fReg  = app.fontRegular ? app.fontRegular : ImGui::GetFont();
+    ImU32 inkCol  = ImGui::ColorConvertFloat4ToU32(pal.ink);
+    ImU32 mutCol  = ImGui::ColorConvertFloat4ToU32(pal.muted);
+    ImU32 accCol  = ImGui::ColorConvertFloat4ToU32(acc.color);
+
+    const float cx = W * 0.5f;
+    const float badgeY = cMin.y + Sx(58.0f);
+    dl->AddCircleFilled(ImVec2(cx, badgeY), Sx(28.0f), IM_COL32(232, 86, 74, 42), 28);
+    dl->AddCircle(ImVec2(cx, badgeY), Sx(28.0f), IM_COL32(232, 86, 74, 230), 28, Sx(2.4f));
+    ImVec2 bangSz = fBold->CalcTextSizeA(Sx(30.0f), FLT_MAX, 0.0f, "!");
+    dl->AddText(fBold, Sx(30.0f), ImVec2(cx - bangSz.x * 0.5f, badgeY - bangSz.y * 0.5f), IM_COL32(238, 96, 84, 255), "!");
+
+    const char* title = Tr(L, "Esta aba fechou inesperadamente",
+                              "This tab closed unexpectedly",
+                              "Esta pestaña se cerró inesperadamente",
+                              "Эта вкладка неожиданно закрылась",
+                              "Cet onglet s'est fermé de façon inattendue",
+                              "Dieser Tab wurde unerwartet beendet");
+    ImVec2 ts = fBold->CalcTextSizeA(Sx(20.0f), FLT_MAX, 0.0f, title);
+    dl->AddText(fBold, Sx(20.0f), ImVec2((W - ts.x) * 0.5f, cMin.y + Sx(106.0f)), inkCol, title);
+
+    std::string dom = (tab && !tab->url.empty()) ? TruncateUtf8(ExtractDomain(tab->url), 42) : std::string();
+    if (!dom.empty()) {
+        ImVec2 ds = fReg->CalcTextSizeA(Sx(15.0f), FLT_MAX, 0.0f, dom.c_str());
+        dl->AddText(fReg, Sx(15.0f), ImVec2((W - ds.x) * 0.5f, cMin.y + Sx(138.0f)), mutCol, dom.c_str());
+    }
+
+    const char* cta = Tr(L, "Toque na tela, aperte A ou ↻ para recarregar",
+                            "Tap screen, press A, or tap ↻ to reload",
+                            "Toca la pantalla, pulsa A o ↻ para recargar",
+                            "Коснитесь экрана, нажмите A или ↻ для перезагрузки",
+                            "Touchez l'écran, appuyez sur A ou ↻ pour recharger",
+                            "Bildschirm antippen, A oder ↻ zum Neuladen");
+    ImVec2 cs = fBold->CalcTextSizeA(Sx(15.5f), FLT_MAX, 0.0f, cta);
+    float pillW = std::min(cMax.x - cMin.x - Sx(32.0f), cs.x + Sx(32.0f));
+    float pillH = Sx(40.0f);
+    ImVec2 pMin((W - pillW) * 0.5f, cMax.y - Sx(66.0f));
+    ImVec2 pMax(pMin.x + pillW, pMin.y + pillH);
+    dl->AddRectFilled(pMin, pMax, accCol, Sx(20.0f));
+    dl->AddText(fBold, Sx(15.5f),
+                ImVec2(pMin.x + (pillW - cs.x) * 0.5f, pMin.y + (pillH - cs.y) * 0.5f),
+                ImGui::ColorConvertFloat4ToU32(acc.textOnAccent), cta);
+}
+
 void DrawTopScreen(AppState& app) {
     WebTab* tab = app.currentTab();
     if (tab->eglImgDirty && tab->texId && g_glEGLImageTargetTexture2DOES) {
         struct wpe_dmabuf_pool_entry* oldRetired = nullptr;
         struct wpe_view_backend_dmabuf_pool_fdo* pool = nullptr;
+        uint64_t curGen = 0;
         EGLImageKHR imgToBind = EGL_NO_IMAGE_KHR;
         bool handledDmabuf = false;
         {
@@ -7046,6 +7237,7 @@ void DrawTopScreen(AppState& app) {
                 handledDmabuf = true;
                 oldRetired = tab->retiredDmabufEntry;
                 pool = tab->dmabufPool;
+                curGen = tab->generation;
                 tab->retiredDmabufEntry = tab->currentDmabufEntry;
                 tab->currentDmabufEntry = tab->pendingDmabufEntry;
                 tab->pendingDmabufEntry = nullptr;
@@ -7056,7 +7248,7 @@ void DrawTopScreen(AppState& app) {
         }
         if (handledDmabuf) {
             if (oldRetired && pool) {
-                wpe_view_backend_dmabuf_pool_fdo_dispatch_release_entry(pool, oldRetired);
+                SafeReleaseDmabufEntry(pool, oldRetired, curGen);
             }
             if (imgToBind != EGL_NO_IMAGE_KHR) {
                 glBindTexture(GL_TEXTURE_2D, tab->texId);
@@ -7101,6 +7293,8 @@ void DrawTopScreen(AppState& app) {
         DrawSettingsTop(app);
     } else if (tab->showStartPage) {
         DrawStartPage(app);
+    } else if (tab->state == TabLifecycleState::ERROR) {
+        DrawTabErrorScreen(app, tab);
     } else if (!tab->hasValidFrame) {
         ImU32 fillCol = app.isDarkUi() ? IM_COL32(18, 20, 26, 255) : IM_COL32(242, 244, 248, 255);
         bg->AddRectFilled(ImVec2(0.0f, 0.0f), ImVec2(static_cast<float>(g_panelW), static_cast<float>(g_panelH)), fillCol);
@@ -9027,7 +9221,6 @@ static void DismissWhatsNew(AppState& app) {
 void DrawWhatsNewBottom(AppState& app) {
     const Lang L = app.lang;
     const BananaPalette pal = GetEffectivePalette(app);
-    const ActiveAccent acc = GetActiveAccent(app);
     const bool dark = app.isDarkUi();
     ImDrawList* dl = ImGui::GetWindowDrawList();
     ImFont* fBold = app.fontBold ? app.fontBold : ImGui::GetFont();
@@ -9570,7 +9763,8 @@ void DrawBottomScreen(AppState& app) {
         }
         ImGui::SameLine(0.0f, Sx(4.0f));
         if (DrawGlassButton(app, "↻", ImVec2(btnW, navH)) && tab->webView && !tab->url.empty()) {
-            webkit_web_view_reload(tab->webView);
+            if (tab->state == TabLifecycleState::ERROR) app.reloadErrorTab(tab);
+            else webkit_web_view_reload(tab->webView);
         }
         ImGui::SameLine(0.0f, Sx(5.0f));
 
@@ -9903,20 +10097,37 @@ void LoadFonts(AppState& app) {
 
 int main(int argc, char** argv) {
     InstallCrashHandler();
-    bool headlessTest = (argc > 1 && std::strcmp(argv[1], "--headless-test") == 0);
+    bool headlessTest = false;
+    bool safeModeArg = false;
+    std::vector<const char*> posArgs;
+    for (int ai = 1; ai < argc; ++ai) {
+        if (std::strcmp(argv[ai], "--headless-test") == 0) headlessTest = true;
+        else if (std::strcmp(argv[ai], "--safe-mode") == 0) safeModeArg = true;
+        else if (argv[ai][0] != '\0' && argv[ai][0] != '-') posArgs.push_back(argv[ai]);
+    }
     if (headlessTest) {
         std::setvbuf(stdout, nullptr, _IONBF, 0);
         std::setvbuf(stderr, nullptr, _IONBF, 0);
     }
-    std::fprintf(stderr, "[banana] BananaBrowser %s starting...\n", kAppVersion);
+    if (safeModeArg) {
+        setenv("BANANA_FORCE_SW", "1", 1);
+    }
+    std::fprintf(stderr, "[banana] BananaBrowser %s starting%s...\n",
+                 kAppVersion, safeModeArg ? " (--safe-mode)" : "");
 
     AppState app;
+    app.safeMode = safeModeArg;
     app.dataDir = "./userdata";
     app.favDir = "./userdata/favicons";
     app.downloadDir = fs::exists("/data") ? "/data/Downloads" : "./userdata/downloads";
     // Load settings BEFORE configuring WebKit memory/env profile so Debug flags (dbg_force_1gb, dbg_no_cjit, etc.) apply on boot!
     app.totalRamMb = GetTotalRamMb();
     app.loadSettings();
+    if (app.safeMode) {
+        app.showWelcome = false;
+        app.showWhatsNew = false;
+        std::fprintf(stderr, "[safe-mode] Safe Mode ACTIVE (SHM software rendering, startup overlays skipped, WebProcess recycle disabled).\n");
+    }
     app.configureWebKitMemoryPressure();
 
     wpe_loader_init("libWPEBackend-fdo-1.0.so.1");
@@ -10246,7 +10457,7 @@ int main(int argc, char** argv) {
     if (headlessTest) {
         wpe_fdo_initialize_shm();
         initWebContext();
-        const char* testUrl = (argc > 2 && argv[2][0]) ? argv[2] : "https://lite.duckduckgo.com";
+        const char* testUrl = (!posArgs.empty()) ? posArgs[0] : "https://lite.duckduckgo.com";
         std::fprintf(stderr, "[test] Running headless WPE WebKit %s self-test on %s...\n", kAppVersion, testUrl);
         app.hasGl = false;
         WebTab* t = app.newTab(testUrl);
@@ -10311,8 +10522,8 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "[test] Non-blank pixels in %dx%d frame: %d (px0=0x%08X mid=0x%08X)\n",
                      g_panelW, g_panelH, nonWhite, firstPx, midPx);
         bool ok = (t->loadFinished && t->framesReceived > 0 && nonWhite > 1000);
-        if (ok && argc > 3 && argv[3][0]) {
-            const char* url2 = argv[3];
+        if (ok && posArgs.size() > 1) {
+            const char* url2 = posArgs[1];
             std::fprintf(stderr, "[test] Navigating in-tab to second domain: %s (1GB=%d)...\n",
                          url2, app.isProfile1Gb() ? 1 : 0);
             app.navigate(url2);
@@ -10493,9 +10704,23 @@ int main(int argc, char** argv) {
     g_eglCreateImageKHR = reinterpret_cast<PFNEGLCREATEIMAGEKHRPROC>(eglGetProcAddress("eglCreateImageKHR"));
     g_eglDestroyImageKHR = reinterpret_cast<PFNEGLDESTROYIMAGEKHRPROC>(eglGetProcAddress("eglDestroyImageKHR"));
 
+    // Circuit breaker (/tmp/banana_state.lock): if previous session crashed during EGL/DMA-BUF init before first frame,
+    // automatically bypass HW EGL/DMA-BUF for this session!
+    std::string prevLock = ReadStateLock();
+    bool circuitBreakSw = false;
+    if (prevLock == "egl_init") {
+        circuitBreakSw = true;
+        ClearStateLock();
+        std::fprintf(stderr, "[circuit-breaker] Previous session crashed during 'egl_init' — falling back to SHM software mode for this session!\n");
+    }
+
     const char* forceSw = std::getenv("BANANA_FORCE_SW");
+    const bool allowHwGpu = (!app.safeMode && !circuitBreakSw && (!forceSw || forceSw[0] != '1'));
+    if (allowHwGpu) {
+        WriteStateLock("egl_init");
+    }
     bool dmabufPoolReady = false;
-    if ((!forceSw || forceSw[0] != '1') && !hasWlBind && hasDmabufImport &&
+    if (allowHwGpu && !hasWlBind && hasDmabufImport &&
         eglDpy != EGL_NO_DISPLAY && g_glEGLImageTargetTexture2DOES && g_eglCreateImageKHR && g_eglDestroyImageKHR) {
         g_drmRenderFd = ::open("/dev/dri/renderD128", O_RDWR | O_CLOEXEC);
         if (g_drmRenderFd >= 0) {
@@ -10514,7 +10739,7 @@ int main(int argc, char** argv) {
         setenv("BANANA_USE_HW_GPU", "1", 1);
         unsetenv("WEBKIT_SKIA_GPU_PAINTING_THREADS");
         std::fprintf(stderr, "[wpe] Hardware DMA-BUF Pool zero-copy mode ENABLED (no WL_bind needed)!\n");
-    } else if ((!forceSw || forceSw[0] != '1') &&
+    } else if (allowHwGpu &&
         eglDpy != EGL_NO_DISPLAY &&
         g_glEGLImageTargetTexture2DOES != nullptr &&
         wpe_fdo_initialize_for_egl_display(eglDpy)) {
@@ -10523,6 +10748,7 @@ int main(int argc, char** argv) {
         unsetenv("WEBKIT_SKIA_GPU_PAINTING_THREADS");
         std::fprintf(stderr, "[wpe] Hardware EGL/DMA-BUF zero-copy mode ENABLED!\n");
     } else {
+        ClearStateLock();
         app.useEgl = false;
         unsetenv("BANANA_USE_HW_GPU");
         wpe_fdo_initialize_shm();
@@ -11086,6 +11312,8 @@ int main(int argc, char** argv) {
                     // Physical A (BTN_EAST on Anbernic RG DS Nintendo layout)
                     if (inMenu) {
                         app.menuActivate = true;
+                    } else if (!app.tabs.empty() && app.currentTab()->state == TabLifecycleState::ERROR) {
+                        app.reloadErrorTab(app.currentTab());
                     } else if (onStartPageNow() && !app.cursorVisible) {
                         activateStartFocus();
                     } else if (!typingKb) {
@@ -11430,16 +11658,18 @@ int main(int argc, char** argv) {
             for (WebTab* t : app.tabs) {
                 struct wpe_dmabuf_pool_entry* retiredEntry = nullptr;
                 struct wpe_view_backend_dmabuf_pool_fdo* pool = nullptr;
+                uint64_t retiredGen = 0;
                 {
                     std::lock_guard<std::mutex> lk(g_dmabufMtx);
                     if (t->retiredDmabufEntry && t->dmabufPool) {
                         retiredEntry = t->retiredDmabufEntry;
                         pool = t->dmabufPool;
+                        retiredGen = t->generation;
                         t->retiredDmabufEntry = nullptr;
                     }
                 }
                 if (retiredEntry && pool) {
-                    wpe_view_backend_dmabuf_pool_fdo_dispatch_release_entry(pool, retiredEntry);
+                    SafeReleaseDmabufEntry(pool, retiredEntry, retiredGen);
                 }
                 if (t->retiredEglImg && t->exportable) {
                     wpe_view_backend_exportable_fdo_egl_dispatch_release_exported_image(t->exportable, t->retiredEglImg);
@@ -11543,6 +11773,7 @@ int main(int argc, char** argv) {
     }
 
     app.volMon.close();
+    ClearStateLock();
     app.cpuBoost.restore();
     RestoreAllBacklights();
     app.flushPendingDiskWrites();
