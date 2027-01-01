@@ -53,7 +53,7 @@ namespace fs = std::filesystem;
 
 namespace {
 
-constexpr const char* kAppVersion = "0.0.7";
+constexpr const char* kAppVersion = "0.0.8";
 
 // Dynamic dual-panel geometry (panel adapts to RG DS 640x480 and RG DS+ 1024x768; WPE viewport fixed at 640x480 with GPU GL_LINEAR upscale)
 int g_panelW = 640;
@@ -9256,48 +9256,30 @@ void DrawWhatsNewBottom(AppState& app) {
     enum class WnKind { Perf, New, Fix };
     struct WnItem { WnKind kind; const char* text; };
     const WnItem items[] = {
-        {WnKind::Perf, Tr(L, "Renderização zero-copy DMA-BUF nativa na GPU (mais fluidez em sites e vídeos).",
-                             "Native zero-copy GPU DMA-BUF rendering (smoother browsing and video).",
-                             "Renderizado zero-copy DMA-BUF nativo en GPU (mayor fluidez en sitios y vídeo).",
-                             "Нативный zero-copy DMA-BUF на GPU (плавнее сайты и видео).",
-                             "Rendu GPU DMA-BUF zero-copy natif (navigation et vidéo plus fluides).",
-                             "Natives Zero-Copy-GPU-DMA-BUF-Rendering (flüssigeres Surfen & Video).")},
-        {WnKind::Perf, Tr(L, "Controle dinâmico de CPU e GPU no modo Auto (esquenta menos e economiza bateria).",
-                             "Dynamic Auto CPU & GPU power scaling (cooler handheld, better battery).",
-                             "Control dinámico de CPU y GPU en modo Auto (menos calor y más batería).",
-                             "Динамическое управление CPU/GPU в режиме Auto (меньше нагрев и расход батареи).",
-                             "Gestion dynamique CPU/GPU en mode Auto (moins de chauffe et plus d'autonomie).",
-                             "Dynamische Auto-CPU/GPU-Steuerung (kühler und längere Akkulaufzeit).")},
-        {WnKind::Perf, Tr(L, "Rolagem cinética suavizada a 60 Hz e gravação otimizada no cartão SD.",
-                             "Smoother 60 Hz kinetic scrolling and reduced SD card writes.",
-                             "Desplazamiento cinético a 60 Hz más suave y menos escrituras en la SD.",
-                             "Плавная кинетическая прокрутка 60 Гц и меньше записей на SD-карту.",
-                             "Défilement cinétique 60 Hz fluidifié et moins d'écritures sur la carte SD.",
-                             "Flüssigeres 60-Hz-Scrollen und weniger Schreibzugriffe auf die SD-Karte.")},
-        {WnKind::New,  Tr(L, "Controle de JavaScript global (Configurações) e por favorito (JS ON / OFF).",
-                             "Global JavaScript toggle (Settings) and per-bookmark JS ON / OFF.",
-                             "Control de JavaScript global (Ajustes) y por marcador (JS ON / OFF).",
-                             "Переключатель JavaScript глобально (Настройки) и для каждой закладки.",
-                             "Contrôle JavaScript global (Paramètres) et par favori (JS ON / OFF).",
-                             "JavaScript global (Einstellungen) und pro Lesezeichen (JS ON / OFF).")},
-        {WnKind::New,  Tr(L, "Novo Perfil de Energia (Auto / Desempenho / Economia) em Configurações → Debug.",
-                             "New Power Profile (Auto / Max Perf / Power Save) in Settings → Debug.",
-                             "Nuevo Perfil de Energía (Auto / Rendimiento / Ahorro) en Ajustes → Debug.",
-                             "Новый профиль питания (Auto / Макс. / Эко) в Настройки → Отладка.",
-                             "Nouveau Profil d'énergie (Auto / Performance / Économie) dans Paramètres → Debug.",
-                             "Neues Energieprofil (Auto / Leistung / Eco) unter Einstellungen → Debug.")},
-        {WnKind::Fix,  Tr(L, "Corrigido fechamento ao fechar abas e ao trocar de domínio no RG DS+ (1 GB).",
-                             "Fixed crash when closing tabs and switching domains on RG DS+ (1 GB).",
-                             "Corregido cierre al cerrar pestañas y cambiar de dominio en RG DS+ (1 GB).",
-                             "Исправлен вылет при закрытии вкладок и смене домена на RG DS+ (1 ГБ).",
-                             "Corrigé un crash en fermant un onglet ou en changeant de domaine sur RG DS+ (1 Go).",
-                             "Absturz beim Schließen von Tabs und Domainwechsel auf RG DS+ (1 GB) behoben.")},
-        {WnKind::Fix,  Tr(L, "Corrigida rolagem após vídeos no Telegram Web e L2 com telas trocadas (L1+R1).",
-                             "Fixed Telegram Web scroll lock after video and L2 backlight when swapped (L1+R1).",
-                             "Corregido bloqueo de scroll en Telegram Web y L2 con pantallas invertidas (L1+R1).",
-                             "Исправлена прокрутка после видео в Telegram Web и L2 при смене экранов (L1+R1).",
-                             "Corrigé le défilement après vidéo sur Telegram Web et L2 avec écrans inversés.",
-                             "Scroll-Sperre nach Telegram-Web-Videos und L2 bei getauschten Bildschirmen behoben.")}
+        {WnKind::Fix,  Tr(L, "Corrigidos crashes no RG DS+ (1 GB) ao iniciar e ao trocar de site (Issue #1).",
+                             "Fixed RG DS+ (1 GB) crashes on startup and domain switching (Issue #1).",
+                             "Corregidos cierres en RG DS+ (1 GB) al iniciar y cambiar de sitio (Issue #1).",
+                             "Исправлены вылеты на RG DS+ (1 ГБ) при запуске и смене сайта (Issue #1).",
+                             "Corrigé les crashs sur RG DS+ (1 Go) au démarrage et changement de site (Issue #1).",
+                             "Abstürze auf RG DS+ (1 GB) beim Start und Seitenwechsel behoben (Issue #1).")},
+        {WnKind::Perf, Tr(L, "No modo 1 GB, o processo web agora só recicla quando a RAM realmente está baixa.",
+                             "In 1 GB mode, the web process now recycles only under real low-RAM pressure.",
+                             "En modo 1 GB, el proceso web ahora solo se recicla si queda poca RAM.",
+                             "В режиме 1 ГБ веб-процесс теперь перезапускается только при нехватке ОЗУ.",
+                             "En mode 1 Go, le processus web ne se recycle plus que si la RAM est basse.",
+                             "Im 1-GB-Modus wird der Web-Prozess nur noch bei echtem RAM-Mangel recycelt.")},
+        {WnKind::New,  Tr(L, "Nova tela local de recuperação de aba e modo seguro automático (--safe-mode).",
+                             "New local tab recovery screen and automatic safe-mode fallback (--safe-mode).",
+                             "Nueva pantalla local de recuperación de pestaña y modo seguro (--safe-mode).",
+                             "Новый экран восстановления вкладки и авто-переход в безопасный режим (--safe-mode).",
+                             "Nouvel écran de récupération d'onglet et mode sans échec auto (--safe-mode).",
+                             "Neuer Tab-Wiederherstellungsbildschirm und Auto-Safe-Mode (--safe-mode).")},
+        {WnKind::Perf, Tr(L, "Proteção por geração nos buffers DMA-BUF e máquina de estados por aba.",
+                             "Generation-guarded DMA-BUF frame lifecycle and per-tab state machine.",
+                             "Protección por generación en buffers DMA-BUF y máquina de estados por pestaña.",
+                             "Защита буферов DMA-BUF по поколениям и машина состояний вкладок.",
+                             "Protection par génération des buffers DMA-BUF et machine d'états par onglet.",
+                             "Generationsschutz für DMA-BUF-Puffer und Zustandsmaschine pro Tab.")}
     };
 
     const float listW = ImGui::GetContentRegionAvail().x;
